@@ -24,6 +24,7 @@ mod pdf_modifica;
 mod pdf_ocr;
 mod pdf_pagine;
 mod pdf_recupero;
+mod pdf_ritaglio;
 mod quando;
 mod recupero;
 mod rinomina;
@@ -157,6 +158,8 @@ pub enum Comando {
     SalvaCopia,
     EsportaPdf,
     Condividi,
+    /// Il PDF del documento com'è adesso alla stampa di sistema (0.10.2).
+    Stampa,
 }
 
 impl Comando {
@@ -166,6 +169,7 @@ impl Comando {
             Comando::SalvaCopia => "salva una copia",
             Comando::EsportaPdf => "esporta pdf",
             Comando::Condividi => "condividi",
+            Comando::Stampa => "stampa",
         }
     }
 }
@@ -198,6 +202,8 @@ struct Errore {
 /// I titoli dei dialoghi degli errori e il loro pulsante.
 const NON_SI_APRE: &str = "Il file non si apre";
 pub(crate) const NON_SALVATO: &str = "Salvataggio non riuscito";
+/// La stampa (0.10.2) che non è partita: il PDF per la stampa non si è fatto.
+pub(crate) const NON_STAMPATO: &str = "Stampa non riuscita";
 /// «Apri con» con un indirizzo che non si apre (`tascabile_platform::uri_da_aprire`).
 pub(crate) const APRI_CON_RIFIUTATO: &str =
     "Per sicurezza Tascabile non apre i file passati in questo modo: cercalo nella Home con «Cerca nei documenti».";
@@ -1395,6 +1401,10 @@ impl TascabileApp {
             diagnosi("indietro: scrittura del campo confermata");
             return;
         }
+        // «Ritaglia e ingrandisci»: il foglio delle scelte, il ritaglio pronto, il riquadro.
+        if self.indietro_ritaglio_pdf() {
+            return;
+        }
         // Il modo Modifica: l'avviso del carattere, i suoi fogli, Oscura, l'oggetto scelto.
         if self.indietro_modifica_pdf() {
             return;
@@ -1936,7 +1946,7 @@ impl TascabileApp {
     /// Il formato che scriverà `comando`, per la riga della diagnosi anche quando non riesce.
     fn tipo_di(&self, comando: Comando) -> String {
         match (comando, self.editor()) {
-            (Comando::EsportaPdf, _) => "pdf".to_string(),
+            (Comando::EsportaPdf | Comando::Stampa, _) => "pdf".to_string(),
             (_, Some(e)) => salva::formato_della_copia(&e.origine),
             (_, None) => "docx".to_string(),
         }
@@ -1957,11 +1967,18 @@ impl TascabileApp {
             Comando::SalvaCopia => salva::salva_copia(&mut e.s, &mut e.origine, &radice, &ripiego),
             Comando::EsportaPdf => salva::esporta_pdf(&e.s, &e.origine, &radice, &ripiego),
             Comando::Condividi => salva::prepara_condivisione(&e.s, &e.origine, &cache, &ripiego),
+            Comando::Stampa => salva::prepara_stampa(&e.s, &e.origine, &cache, &ripiego),
         };
+        // Il nome del lavoro nella coda di stampa del telefono: quello del documento.
+        let nome_della_stampa = home::nome_da_mostrare(&e.nome, tipo_da_nome(&e.nome)).to_string();
         tascabile_word::editor::svuota_richieste(&mut e.s);
         scrivi_esito(comando.etichetta(), &tipo, &esito);
         let r = match esito {
             Ok(r) => r,
+            Err(err) if comando == Comando::Stampa => {
+                self.errore = Some(Errore { titolo: NON_STAMPATO, testo: tascabile_touch::tf!("Non riesco a preparare la stampa: {}", err) });
+                return false;
+            }
             Err(err) => {
                 self.errore = Some(Errore { titolo: NON_SALVATO, testo: tascabile_touch::tf!("Non riesco a salvare: {}", err) });
                 return false;
@@ -2018,6 +2035,8 @@ impl TascabileApp {
             }
             salva::Come::Copia => self.avvisa_col_condividi(tascabile_touch::tf!("Salvato in Documents/Tascabile: {}", file_di(&r)), &r.percorso),
             salva::Come::Pdf => self.avvisa_col_condividi(tascabile_touch::tf!("PDF pronto in Documents/Tascabile: {}", file_di(&r)), &r.percorso),
+            // La finestra di stampa del sistema è già l'esito.
+            salva::Come::Condivisione if comando == Comando::Stampa => self.piattaforma.stampa(&r.percorso, &nome_della_stampa),
             // Il foglio di condivisione del sistema è già l'esito.
             salva::Come::Condivisione => self.piattaforma.condividi_file(&r.percorso, salva::mime(&r.tipo), "Condividi il documento"),
         }
@@ -2056,6 +2075,22 @@ impl TascabileApp {
                 self.piattaforma.condividi_file(&r.percorso, salva::mime(&r.tipo), titolo);
             }
             Err(e) => self.errore = Some(Errore { titolo: NON_CONDIVISO, testo: tascabile_touch::tf!("Non riesco a condividere il file: {}", e) }),
+        }
+    }
+
+    /// Un PDF già scritto (il ritaglio appena fatto) alla stampa di sistema: copiato in una
+    /// sottocartella nuova di `condivisi/`, come per condividerlo. Nella diagnosi la misura, mai il
+    /// nome.
+    pub(crate) fn stampa_il_file(&mut self, file: &Path) {
+        let esito = salva::copia_in_condivisi(file, &self.piattaforma.cartella_cache());
+        scrivi_esito("stampa subito", "pdf", &esito);
+        match esito {
+            Ok(r) => {
+                let nome =
+                    home::nome_da_mostrare(&file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), Tipo::Pdf).to_string();
+                self.piattaforma.stampa(&r.percorso, &nome);
+            }
+            Err(e) => self.errore = Some(Errore { titolo: NON_STAMPATO, testo: tascabile_touch::tf!("Non riesco a preparare la stampa: {}", e) }),
         }
     }
 
@@ -11112,6 +11147,260 @@ mod test {
                 h.get_by_role_and_label(Role::Button, pdf_lavoro::RIPETI_MODIFICA);
             }
         }
+    }
+
+    // ---- Stampa e «Ritaglia e ingrandisci» (0.10.2, richiesta dell'autore del 9/12/2026) ----
+
+    /// Il pulsante più largo con questa etichetta, poi qualche frame: la voce del menu, della
+    /// finestra o degli Strumenti, non l'icona della barra in alto che si chiama uguale.
+    fn tocca_il_piu_largo(h: &mut Telefono, etichetta: &str) {
+        // In un foglio più alto dello schermo la voce si porta in vista, come col dito.
+        h.get_all_by_label(etichetta).max_by(|a, b| a.rect().width().total_cmp(&b.rect().width())).expect("c'è").scroll_to_me();
+        h.run_steps(4);
+        h.get_all_by_label(etichetta).max_by(|a, b| a.rect().width().total_cmp(&b.rect().width())).expect("c'è").click();
+        h.run_steps(2);
+    }
+
+    /// Le stampe arrivate alla piattaforma finta: il PDF e il nome del lavoro.
+    fn le_stampe(h: &Telefono) -> Vec<(PathBuf, String)> {
+        h.state().piattaforma.stampe()
+    }
+
+    /// Stampa dalla barra in alto (a 372 dp dentro lo schermo), dal menu e dagli Strumenti: il PDF
+    /// pronto ha le pagine del documento, il lavoro di stampa ha il suo nome, il documento non
+    /// cambia e nella diagnosi il nome non c'è.
+    #[test]
+    fn il_pdf_si_stampa_dalla_barra_dal_menu_e_dagli_strumenti() {
+        let (mut h, _dir, _) = telefono_con_la_lettera("stampa-pdf", egui::vec2(372.0, 827.0), 3.0);
+        let icona = h.get_by_role_and_label(Role::Button, schermo_pdf::STAMPA).rect();
+        assert!(icona.right() <= 372.0 && icona.top() >= 0.0, "{icona:?}");
+        tocca(&mut h, schermo_pdf::STAMPA);
+        aspetta_il_motore(&mut h);
+        let stampe = le_stampe(&h);
+        assert_eq!(stampe.len(), 1, "{}", diagnosi_della_prova());
+        assert_eq!(stampe[0].1, "Lettera Kilimangiaro");
+        assert_eq!(tascabile_pdf::Pdf::apri(std::fs::read(&stampe[0].0).unwrap(), None).unwrap().pagine(), 2);
+        assert_eq!(h.state().pdf_modificato(), Some(false));
+        tocca(&mut h, schermo_pdf::MENU);
+        tocca_il_piu_largo(&mut h, schermo_pdf::STAMPA);
+        aspetta_il_motore(&mut h);
+        tocca(&mut h, pdf_lavoro::STRUMENTI);
+        h.run_steps(6);
+        tocca_il_piu_largo(&mut h, schermo_pdf::STAMPA);
+        aspetta_il_motore(&mut h);
+        assert_eq!(le_stampe(&h).len(), 3, "{}", diagnosi_della_prova());
+        let d = diagnosi_della_prova();
+        assert!(d.contains("] stampa: pdf di "), "{d}");
+        assert!(!d.contains("Kilimangiaro"), "{d}");
+    }
+
+    /// Un PDF che chi l'ha fatto non lascia stampare: lo si dice, e niente va alla stampa.
+    #[test]
+    fn un_pdf_che_vieta_la_stampa_lo_dice() {
+        let (piattaforma, dir) = piattaforma_di_prova("stampa-vietata");
+        let percorso = dir.join("radice/Vietato.pdf");
+        let pagina = tascabile_pdf::prova::Pagina::bianca(595.0, 842.0);
+        std::fs::write(&percorso, tascabile_pdf::prova::vieta_la_stampa(tascabile_pdf::prova::pdf(&[pagina]))).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        h.state_mut().apri_file(&percorso, "Vietato.pdf");
+        aspetta_il_lettore(&mut h);
+        tocca(&mut h, schermo_pdf::STAMPA);
+        aspetta_il_motore(&mut h);
+        h.get_by_label(NON_STAMPATO);
+        h.get_by_label(pdf_lavoro::STAMPA_VIETATA);
+        assert!(le_stampe(&h).is_empty());
+    }
+
+    /// Un Word si stampa dal menu col suo PDF, modifiche non salvate comprese, senza salvarlo.
+    #[test]
+    fn il_word_si_stampa_dal_menu() {
+        let (mut h, _d) = telefono_con_un_docx_modificato("stampa-word", "Verbale Zanzibar.docx");
+        tocca(&mut h, schermo_editor::MENU);
+        tocca(&mut h, schermo_pdf::STAMPA);
+        let stampe = le_stampe(&h);
+        assert_eq!(stampe.len(), 1, "{}", diagnosi_della_prova());
+        assert_eq!(stampe[0].1, "Verbale Zanzibar");
+        assert!(std::fs::read(&stampe[0].0).unwrap().starts_with(b"%PDF"));
+        assert!(h.state().editor().is_some_and(|e| e.s.dirty), "stampare non salva");
+        assert!(!diagnosi_della_prova().contains("Zanzibar"));
+    }
+
+    /// Le Slide si stampano dal menu: il PDF delle slide va alla stampa, non in Documents.
+    #[test]
+    fn le_slide_si_stampano_dal_menu() {
+        let mut h = telefono_col_file("stampa-slide", "Lezione Zanzibar.pptx", tascabile_slide::prova::LEZIONE);
+        dal_menu_delle_slide(&mut h, schermo_pdf::STAMPA);
+        aspetta_il_pdf_delle_slide(&mut h);
+        let stampe = le_stampe(&h);
+        assert_eq!(stampe.len(), 1, "{}", diagnosi_della_prova());
+        assert_eq!(stampe[0].1, "Lezione Zanzibar");
+        assert_eq!(tascabile_pdf::Pdf::apri(std::fs::read(&stampe[0].0).unwrap(), None).unwrap().pagine(), 3);
+        let documenti = h.state().piattaforma.radice_archivio().join("Documents/Tascabile/Lezione Zanzibar.pdf");
+        assert!(!documenti.exists(), "la stampa ha lasciato un PDF in Documents");
+        assert!(!diagnosi_della_prova().contains("Zanzibar"));
+    }
+
+    /// «Ritaglia e ingrandisci» dal menu: il riquadro si stringe attorno alla parte stampata (un
+    /// quadrato in alto a sinistra), «Ingrandisci», A5, «Crea»: un PDF nuovo in Documents/Tascabile
+    /// con una pagina A5, e la finestra «Ritaglio pronto» che lo stampa. Il PDF aperto resta quello.
+    #[test]
+    fn il_ritaglio_parte_attorno_alla_parte_stampata_e_fa_un_foglio_a5() {
+        let (piattaforma, dir) = piattaforma_di_prova("ritaglio");
+        let percorso = dir.join("radice/Spedizione Zanzibar.pdf");
+        let pagina = tascabile_pdf::prova::Pagina { larghezza: 595.0, altezza: 842.0, rotazione: 0, contenuto: "0 g 60 722 40 40 re f" };
+        std::fs::write(&percorso, tascabile_pdf::prova::pdf(&[pagina])).unwrap();
+        let misura = egui::vec2(372.0, 827.0);
+        let mut h = telefono_di(TascabileApp::new(piattaforma, Instant::now()), misura, 3.0);
+        h.state_mut().apri_file(&percorso, "Spedizione Zanzibar.pdf");
+        aspetta_il_lettore(&mut h);
+        tocca(&mut h, schermo_pdf::MENU);
+        tocca(&mut h, pdf_ritaglio::RITAGLIA);
+        let fine = Instant::now() + Duration::from_secs(20);
+        loop {
+            h.step();
+            let (pagina, r) = h.state().riquadro_del_ritaglio().expect("il riquadro c'è");
+            assert_eq!(pagina, 0);
+            if r[2] - r[0] < 100.0 {
+                assert!((r[0] - 58.5).abs() < 3.0 && (r[1] - 78.5).abs() < 3.0 && (r[2] - 101.5).abs() < 3.0, "{r:?}");
+                break;
+            }
+            assert!(Instant::now() < fine, "il riquadro non si è stretto attorno al quadrato: {r:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.get_by_label(pdf_ritaglio::SPIEGA_RITAGLIO);
+        // Al posto della barra dei modi, quella del ritaglio.
+        assert!(h.query_by_role_and_label(Role::Button, pdf_lavoro::STRUMENTI).is_none());
+        tocca(&mut h, pdf_ritaglio::INGRANDISCI);
+        h.run_steps(12);
+        h.get_by_label("A5").click();
+        h.run_steps(2);
+        tocca(&mut h, pdf_ritaglio::CREA);
+        aspetta_il_motore(&mut h);
+        let ritaglio = dir.join("radice/Documents/Tascabile/Spedizione Zanzibar - ritaglio A5.pdf");
+        assert!(ritaglio.is_file(), "{}", diagnosi_della_prova());
+        let p = tascabile_pdf::Pdf::apri(std::fs::read(&ritaglio).unwrap(), None).unwrap();
+        let m = p.misure()[0];
+        assert!((m.larghezza - 419.53).abs() < 0.5 && (m.altezza - 595.28).abs() < 0.5, "{m:?}");
+        h.get_by_label(pdf_ritaglio::RITAGLIO_PRONTO);
+        let schermo = egui::Rect::from_min_size(egui::Pos2::ZERO, misura);
+        for b in [schermo_pdf::CHIUDI, pdf_ritaglio::APRI_IL_RITAGLIO, CONDIVIDI_SUBITO] {
+            let r = h.get_by_role_and_label(Role::Button, b).rect();
+            assert!(schermo.contains_rect(r), "«{b}» esce dallo schermo: {r:?}");
+        }
+        assert!(h.state().riquadro_del_ritaglio().is_none(), "il riquadro è rimasto");
+        tocca_il_piu_largo(&mut h, schermo_pdf::STAMPA);
+        let stampe = le_stampe(&h);
+        assert_eq!(stampe.len(), 1, "{}", diagnosi_della_prova());
+        assert_eq!(stampe[0].1, "Spedizione Zanzibar - ritaglio A5");
+        assert!(h.query_by_label(pdf_ritaglio::RITAGLIO_PRONTO).is_none());
+        assert_eq!(h.state().pdf.as_ref().unwrap().nome, "Spedizione Zanzibar.pdf");
+        let d = diagnosi_della_prova();
+        assert!(d.contains("] pdf: ritaglio, riquadro attorno alla parte stampata\n"), "{d}");
+        assert!(!d.contains("Zanzibar"), "{d}");
+    }
+
+    /// Indietro e «Lascia stare» tolgono il riquadro; «Tutte le pagine» su 10×15 cm fa un foglio
+    /// per pagina, della misura dell'etichetta.
+    #[test]
+    fn il_ritaglio_si_lascia_stare_e_tutte_le_pagine_fanno_un_foglio_per_pagina() {
+        let (mut h, dir, _) = telefono_con_la_lettera("ritaglio-tutte", egui::vec2(412.0, 915.0), 2.625);
+        tocca(&mut h, schermo_pdf::MENU);
+        tocca(&mut h, pdf_ritaglio::RITAGLIA);
+        assert!(h.state().riquadro_del_ritaglio().is_some());
+        indietro(&mut h);
+        assert!(h.state().riquadro_del_ritaglio().is_none());
+        tocca(&mut h, schermo_pdf::MENU);
+        tocca(&mut h, pdf_ritaglio::RITAGLIA);
+        tocca(&mut h, pdf_modifica::ANNULLA_OSCURA);
+        assert!(h.state().riquadro_del_ritaglio().is_none());
+        tocca(&mut h, schermo_pdf::MENU);
+        tocca(&mut h, pdf_ritaglio::RITAGLIA);
+        tocca(&mut h, pdf_ritaglio::INGRANDISCI);
+        h.run_steps(12);
+        h.get_by_label(pdf_ritaglio::TUTTE_LE_PAGINE).click();
+        h.run_steps(2);
+        h.get_by_label("10×15 cm").click();
+        h.run_steps(2);
+        tocca(&mut h, pdf_ritaglio::CREA);
+        aspetta_il_motore(&mut h);
+        let ritaglio = dir.join("radice/Documents/Tascabile/Lettera Kilimangiaro - ritaglio 10×15 cm.pdf");
+        assert!(ritaglio.is_file(), "{}", diagnosi_della_prova());
+        let p = tascabile_pdf::Pdf::apri(std::fs::read(&ritaglio).unwrap(), None).unwrap();
+        assert_eq!(p.pagine(), 2);
+        let m = p.misure()[1];
+        assert!((m.larghezza - 288.0).abs() < 0.5 && (m.altezza - 432.0).abs() < 0.5, "{m:?}");
+        // Indietro chiude la finestra del ritaglio pronto.
+        h.get_by_label(pdf_ritaglio::RITAGLIO_PRONTO);
+        indietro(&mut h);
+        assert!(h.query_by_label(pdf_ritaglio::RITAGLIO_PRONTO).is_none());
+    }
+
+    /// Il ritaglio di un PDF con la password: prima la domanda, perché il ritaglio non l'avrà e va
+    /// in Documents/Tascabile. «Annulla» torna al riquadro e non scrive niente; «Crea senza
+    /// password» lo fa, e il ritaglio si apre senza password.
+    #[test]
+    fn il_ritaglio_di_un_pdf_con_la_password_chiede_prima() {
+        let (piattaforma, dir) = piattaforma_di_prova("ritaglio-password");
+        let percorso = dir.join("radice/Referto Zanzibar.pdf");
+        std::fs::write(&percorso, tascabile_pdf::prova::cifrato("Kilimangiaro9")).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        h.state_mut().apri_file(&percorso, "Referto Zanzibar.pdf");
+        aspetta_la_password(&mut h);
+        scrivi(&mut h, "Kilimangiaro9");
+        tocca(&mut h, schermo_pdf::APRI);
+        aspetta_il_lettore(&mut h);
+        tocca(&mut h, schermo_pdf::MENU);
+        tocca(&mut h, pdf_ritaglio::RITAGLIA);
+        tocca(&mut h, pdf_ritaglio::INGRANDISCI);
+        h.run_steps(12);
+        tocca(&mut h, pdf_ritaglio::CREA);
+        // Il foglio delle scelte scende: il suo velo prende i tocchi finché non è giù.
+        h.run_steps(12);
+        h.get_by_label(pdf_ritaglio::RITAGLIO_SENZA_PASSWORD);
+        tocca(&mut h, schermo_pdf::ANNULLA);
+        let d = diagnosi_della_prova();
+        let righe: Vec<&str> = d.lines().filter(|r| r.contains("ritaglio")).collect();
+        assert!(h.query_by_label(pdf_ritaglio::RITAGLIO_SENZA_PASSWORD).is_none(), "{righe:#?}");
+        assert!(h.state().riquadro_del_ritaglio().is_some(), "«Annulla» non è tornato al riquadro");
+        let cartella = dir.join("radice/Documents/Tascabile");
+        assert!(!cartella.exists() || std::fs::read_dir(&cartella).unwrap().next().is_none(), "«Annulla» ha scritto un file");
+        tocca(&mut h, pdf_ritaglio::INGRANDISCI);
+        h.run_steps(12);
+        tocca(&mut h, pdf_ritaglio::CREA);
+        h.run_steps(12);
+        tocca(&mut h, pdf_ritaglio::CREA_SENZA_PASSWORD);
+        aspetta_il_motore(&mut h);
+        let ritaglio = cartella.join("Referto Zanzibar - ritaglio A4.pdf");
+        assert!(ritaglio.is_file(), "{}", diagnosi_della_prova());
+        assert!(tascabile_pdf::Pdf::apri(std::fs::read(&ritaglio).unwrap(), None).is_ok(), "il ritaglio chiede la password");
+        h.get_by_label(pdf_ritaglio::RITAGLIO_PRONTO);
+        assert!(!diagnosi_della_prova().contains("Zanzibar"));
+    }
+
+    /// La stampa di un PDF con la password: prima l'avviso, perché alla stampa va una copia senza.
+    /// «Annulla» non stampa; «Stampa» sì (controllo di Neon del 9/12, punto 1).
+    #[test]
+    fn la_stampa_di_un_pdf_con_la_password_avvisa_prima() {
+        let (piattaforma, dir) = piattaforma_di_prova("stampa-password");
+        let percorso = dir.join("radice/Referto Zanzibar.pdf");
+        std::fs::write(&percorso, tascabile_pdf::prova::cifrato("Kilimangiaro9")).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        h.state_mut().apri_file(&percorso, "Referto Zanzibar.pdf");
+        aspetta_la_password(&mut h);
+        scrivi(&mut h, "Kilimangiaro9");
+        tocca(&mut h, schermo_pdf::APRI);
+        aspetta_il_lettore(&mut h);
+        tocca(&mut h, schermo_pdf::STAMPA);
+        h.get_by_label(pdf_ritaglio::STAMPA_DI_UN_PDF_CON_PASSWORD);
+        tocca(&mut h, schermo_pdf::ANNULLA);
+        assert!(h.query_by_label(pdf_ritaglio::STAMPA_DI_UN_PDF_CON_PASSWORD).is_none());
+        assert!(le_stampe(&h).is_empty(), "«Annulla» ha stampato");
+        tocca(&mut h, schermo_pdf::STAMPA);
+        tocca_il_piu_largo(&mut h, schermo_pdf::STAMPA);
+        aspetta_il_motore(&mut h);
+        let stampe = le_stampe(&h);
+        assert_eq!(stampe.len(), 1, "{}", diagnosi_della_prova());
+        assert!(tascabile_pdf::Pdf::apri(std::fs::read(&stampe[0].0).unwrap(), None).is_ok());
     }
 
     /// La copia definitiva pronta non è un avviso che sparisce: un dialogo dice dov'è, col nome

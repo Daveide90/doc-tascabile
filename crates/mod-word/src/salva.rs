@@ -407,6 +407,15 @@ pub fn prepara_condivisione(s: &Session, origine: &Origine, cache: &Path, ripieg
     Ok(salvato(file, byte.len(), &ext, Come::Condivisione))
 }
 
+/// «Stampa»: il PDF del documento com'è adesso, anche con le modifiche non salvate, in
+/// `cartella_cache()/condivisi/`, per la stampa di sistema (lo stesso PDF di «Esporta PDF»). Il
+/// documento resta com'è e niente va in Documents/Tascabile.
+pub fn prepara_stampa(s: &Session, origine: &Origine, cache: &Path, ripiego: &str) -> Result<Salvato, ErroreSalva> {
+    let base = base_del_nome(origine, &s.doc, ripiego);
+    let byte = byte_del_documento(&s.doc, "pdf")?;
+    byte_in_condivisi(&format!("{base}.pdf"), &byte, cache)
+}
+
 /// Un file già scritto (il PDF esportato, un documento dei recenti) copiato in `condivisi/` per
 /// condividerlo.
 pub fn copia_in_condivisi(file: &Path, cache: &Path) -> Result<Salvato, ErroreSalva> {
@@ -690,6 +699,21 @@ mod test {
         let c = copia_in_condivisi(&r2.percorso, &d.join("cache")).unwrap();
         assert_ne!(c.percorso, r2.percorso);
         assert_eq!(std::fs::read_dir(d.join("cache/condivisi")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn la_stampa_prepara_il_pdf_del_documento_in_condivisi() {
+        let d = cartella("stampa");
+        let mut s = documento("Verbale", "Testo");
+        s.run("text.insert", &json!({ "text": " non salvato", "raw": true })).unwrap();
+        let r = prepara_stampa(&s, &Origine::Nuovo, &d.join("cache"), "Documento").unwrap();
+        assert_eq!(r.percorso.file_name().unwrap(), "Verbale.pdf");
+        assert_eq!(r.percorso.parent().unwrap().parent().unwrap(), d.join("cache/condivisi"));
+        assert_eq!(r.tipo, "pdf");
+        assert!(std::fs::read(&r.percorso).unwrap().starts_with(b"%PDF"));
+        assert!(s.dirty, "stampare non salva");
+        // Niente in Documents/Tascabile.
+        assert!(!d.join("radice").exists());
     }
 
     #[test]

@@ -4,6 +4,14 @@
 
 ## English
 
+### 0.10.2 · 9 December 2026
+
+Print with one tap, and crop a small label into a full sheet.
+
+- **Print.** A printer button in the PDF top bar, and «Print» in the menu of PDFs, Word documents and slides and in the PDF Tools. The app prepares a PDF of the document as it is now, unsaved changes and comments included, and opens Android's print window, where you choose printer, copies, pages, paper and colour. A PDF that opens with a password asks first, because the copy sent to the printer has no password. A PDF whose author does not allow printing is not printed, and the app says so. Spreadsheets cannot be printed yet.
+- **Crop and enlarge.** In the PDF menu and in Tools: a box appears on the page, already around the printed part (a small shipping label, for example). Move it with a finger or resize it from its two dots, then «Enlarge»: choose the sheet (A4, A3, A5 or a 10×15 cm label), this page or all pages with the same box, and «Create». A new PDF is saved in Documents/Tascabile with only the box, enlarged to fill the sheet; the original stays as it is. Text, lines and barcodes stay sharp at any size, because the page is not turned into a picture; a photo inside the PDF is enlarged with its own pixels. What was outside the box, including text hidden beyond the visible edge of the page, is removed from the new file, not just hidden. A PDF that opens with a password asks first, because the crop has none; «all pages» works up to 200 pages. The «Crop ready» window has «Print» and «Share».
+- **Security.** Two libraries updated after new advisories: serde_json 1.0.157 (a specially crafted JSON file could crash the app) and curve25519-dalek 5.1.0 (the affected code runs only on PC processors, not on phones).
+
 ### 0.10.1 · 27 November 2026
 
 Safer blockchain timestamps, after the first security audit.
@@ -152,6 +160,14 @@ Fixes from a review of the whole app.
 - **Beta.** Word, PDF and slides in one app. Fixes for Italian Word styles, scans, replaced photos, links on text, text recognition and export to Word of scans; slides reviewed; a quick guide in Settings.
 
 ## Italiano
+
+### 0.10.2 · 9 dicembre 2026
+
+Stampa con un tocco, e un'etichetta piccola che diventa un foglio intero.
+
+- **Stampa.** Un pulsante con la stampante nella barra in alto dei PDF, e «Stampa» nel menu dei PDF, dei documenti Word e delle slide e negli Strumenti dei PDF. L'app prepara un PDF del documento com'è adesso, con le modifiche non salvate e i commenti, e apre la finestra di stampa di Android: lì si scelgono stampante, copie, pagine, carta e colore. Un PDF che si apre con una password chiede prima, perché la copia che va alla stampante non ha la password. Un PDF che chi l'ha creato non lascia stampare non si stampa, e l'app lo dice. I fogli di calcolo non si possono ancora stampare.
+- **Ritaglia e ingrandisci.** Nel menu dei PDF e negli Strumenti: sulla pagina compare un riquadro, già attorno alla parte stampata (per esempio una piccola etichetta di spedizione). Si sposta col dito e si misura dai due pallini; poi «Ingrandisci»: si sceglie il foglio (A4, A3, A5 o etichetta 10×15 cm), solo questa pagina o tutte con lo stesso riquadro, e «Crea». In Documents/Tascabile nasce un PDF nuovo con dentro solo il riquadro, ingrandito fino a riempire il foglio; l'originale resta com'è. Testo, linee e codici a barre restano nitidi a ogni misura, perché la pagina non diventa un'immagine; una foto dentro il PDF si ingrandisce con i suoi pixel. Quello che stava fuori dal riquadro, compreso il testo nascosto oltre il bordo visibile della pagina, viene tolto dal file nuovo, non solo nascosto. Un PDF che si apre con una password chiede prima, perché il ritaglio non l'avrà; «tutte le pagine» va fino a 200 pagine. La finestra «Ritaglio pronto» ha «Stampa» e «Condividi».
+- **Sicurezza.** Due librerie aggiornate dopo avvisi nuovi: serde_json 1.0.157 (un file JSON preparato apposta poteva far chiudere l'app) e curve25519-dalek 5.1.0 (il codice difettoso gira solo sui processori dei PC, non sui telefoni).
 
 ### 0.10.1 · 27 novembre 2026
 

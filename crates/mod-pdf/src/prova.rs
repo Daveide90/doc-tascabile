@@ -79,6 +79,21 @@ pub fn cifrato(password: &str) -> Vec<u8> {
     s.save_bytes(id).expect("il motore lo salva").to_vec()
 }
 
+/// `byte` protetti dal motore con la sola password del proprietario e la stampa vietata: si aprono
+/// senza password ma non si stampano (e quindi non si ritagliano).
+pub fn vieta_la_stampa(byte: Vec<u8>) -> Vec<u8> {
+    use std::sync::Arc;
+    let mut s = pdfcraft_engine::Session::new();
+    let id = s.open("prova.pdf", None, Arc::new(byte), None).expect("il PDF di prova si apre");
+    let protezione = pdfcraft_engine::Protection {
+        permissions_password: Some("proprietario".into()),
+        printing: pdfcraft_engine::Printing::None,
+        ..Default::default()
+    };
+    s.apply(id, pdfcraft_engine::Edit::Protect(protezione)).expect("il motore lo protegge");
+    s.save_bytes(id).expect("il motore lo salva").to_vec()
+}
+
 /// `byte` firmati dal motore con un'identità fatta qui (chiave P-256, certificato firmato da sé,
 /// «Firmatario di prova»): una firma digitale invisibile, integra ma di qualcuno che il telefono
 /// non conosce. Con `certificazione` è una certificazione col permesso DocMDP dato (1 nessuna

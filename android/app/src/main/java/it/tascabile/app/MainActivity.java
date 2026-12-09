@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.database.Cursor;
@@ -22,7 +23,14 @@ import android.os.CancellationSignal;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.PersistableBundle;
+import android.print.PageRange;
+import android.print.PrintAttributes;
+import android.print.PrintDocumentAdapter;
+import android.print.PrintDocumentInfo;
+import android.print.PrintManager;
+import java.io.FileInputStream;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.text.InputType;
@@ -375,6 +383,132 @@ public class MainActivity extends GameActivity {
             nativeDiagnosi("condividi file: fuori dalla cartella condivisi (IllegalArgumentException)");
         } catch (ActivityNotFoundException e) {
             nativeDiagnosi("condividi file: nessuna app per condividere (ActivityNotFoundException)");
+        }
+    }
+
+    /**
+     * Chiamato da Rust sul thread principale: stampa con la stampa di sistema un PDF già pronto in
+     * getCacheDir()/condivisi/. Il PDF lo ha fatto il Rust (stampa del motore, Word, Slide): qui si
+     * consegna e basta. Guida di Android «Print custom documents» (training/printing/custom-docs):
+     * l'app produce il PDF e lo passa con PrintManager e un PrintDocumentAdapter; i metodi
+     * dell'adattatore girano sul thread principale, il lavoro lungo va altrove. Il nome del lavoro
+     * è il nome del documento: resta nella coda di stampa del telefono, ed è giusto così. Il file
+     * si cancella a fine stampa (onFinish) o se la stampa non parte. Alla diagnosi solo il tipo
+     * degli errori: i messaggi delle eccezioni possono avere il percorso.
+     */
+    public void tascabileStampa(String percorso, String nome) {
+        File file = new File(percorso);
+        // Solo i PDF preparati dal Rust in cache/condivisi/: lo controlla già il Rust, qui di nuovo
+        // sui percorsi veri (collegamenti risolti), prima di leggerlo e poi cancellarlo (controllo
+        // di Neon del 9/12/2026).
+        if (!dentroCondivisi(file)) {
+            nativeDiagnosi("stampa: fuori dalla cartella condivisi, rifiutata");
+            return;
+        }
+        try {
+            PrintManager stampa = (PrintManager) getSystemService(Context.PRINT_SERVICE);
+            if (stampa == null) {
+                nativeDiagnosi("stampa: il telefono non ha la stampa di sistema");
+                file.delete();
+                return;
+            }
+            stampa.print(nome, new AdattatoreStampa(file, nome), null);
+        } catch (RuntimeException e) {
+            nativeDiagnosi("stampa: non partita (" + e.getClass().getSimpleName() + ")");
+            file.delete();
+        }
+    }
+
+    /** Il file sta, coi collegamenti risolti, dentro getCacheDir()/condivisi/. */
+    private boolean dentroCondivisi(File file) {
+        try {
+            String cartella = new File(getCacheDir(), "condivisi").getCanonicalPath() + File.separator;
+            return file.getCanonicalPath().startsWith(cartella);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /**
+     * L'adattatore della stampa di sistema per un PDF già fatto: lo copia dove la stampa lo chiede e
+     * lo cancella alla fine. Le pagine scelte nella finestra di stampa le toglie il sistema: qui si
+     * scrivono tutte e si risponde PageRange.ALL_PAGES. Le pagine le conta il sistema
+     * (PAGE_COUNT_UNKNOWN): niente lettura del PDF sul thread principale.
+     */
+    private static final class AdattatoreStampa extends PrintDocumentAdapter {
+        private final File file;
+        private final String nome;
+        private final Handler principale = new Handler(Looper.getMainLooper());
+
+        AdattatoreStampa(File file, String nome) {
+            this.file = file;
+            this.nome = nome;
+        }
+
+        @Override
+        public void onLayout(PrintAttributes prima, PrintAttributes adesso, CancellationSignal annulla,
+                             LayoutResultCallback esito, Bundle extra) {
+            if (annulla.isCanceled()) {
+                esito.onLayoutCancelled();
+                return;
+            }
+            String titolo = nome.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf") ? nome : nome + ".pdf";
+            PrintDocumentInfo info = new PrintDocumentInfo.Builder(titolo)
+                    .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                    .setPageCount(PrintDocumentInfo.PAGE_COUNT_UNKNOWN)
+                    .build();
+            // Il PDF è già fatto: cambia solo alla prima impaginazione, le scelte dopo (foglio,
+            // verso) le adatta il sistema, e così non chiede di riscriverlo.
+            esito.onLayoutFinished(info, prima == null);
+        }
+
+        @Override
+        public void onWrite(PageRange[] quali, ParcelFileDescriptor destinazione, CancellationSignal annulla,
+                            WriteResultCallback esito) {
+            new Thread(() -> {
+                // Prima si copia e si chiudono i file, poi si risponde al sistema, sul thread
+                // principale. Qualunque errore diventa onWriteFailed, mai un'app che si chiude.
+                String errore = null;
+                boolean fermata = false;
+                try (InputStream da = new FileInputStream(file);
+                     OutputStream a = new FileOutputStream(destinazione.getFileDescriptor())) {
+                    byte[] pezzo = new byte[64 * 1024];
+                    int letti;
+                    while ((letti = da.read(pezzo)) > 0) {
+                        if (annulla.isCanceled()) {
+                            fermata = true;
+                            break;
+                        }
+                        a.write(pezzo, 0, letti);
+                    }
+                } catch (IOException | RuntimeException e) {
+                    errore = e.getClass().getSimpleName();
+                    nativeDiagnosi("stampa: file non copiato (" + errore + ")");
+                }
+                final String fallita = errore;
+                final boolean annullata = fermata;
+                principale.post(() -> {
+                    if (fallita != null) {
+                        esito.onWriteFailed(fallita);
+                    } else if (annullata) {
+                        esito.onWriteCancelled();
+                    } else {
+                        esito.onWriteFinished(new PageRange[] { PageRange.ALL_PAGES });
+                    }
+                });
+            }, "stampa").start();
+        }
+
+        @Override
+        public void onFinish() {
+            File cartella = file.getParentFile();
+            if (!file.delete() && file.exists()) {
+                nativeDiagnosi("stampa: file temporaneo non cancellato, lo toglie la pulizia");
+            }
+            // La sottocartella di questa stampa, se è rimasta vuota (delete non tocca le piene).
+            if (cartella != null) {
+                cartella.delete();
+            }
         }
     }
 

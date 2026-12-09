@@ -35,6 +35,7 @@ use crate::informazioni::Informazioni;
 use crate::modifica::{GenereModifica, Modifica, Protezione, Toccate, firme_intatte};
 use crate::moduli::{Campo, Segno, pagine_cambiate};
 use crate::navigazione::{Collegamento, Segnalibro};
+use crate::stampa::Lavoro;
 
 /// Chi chiede un frame all'interfaccia quando arriva una risposta.
 pub type Risveglio = Arc<dyn Fn() + Send + Sync>;
@@ -99,6 +100,9 @@ pub struct Istantanea {
     pub numeri: bool,
     /// Il documento ha una password (anche messa adesso e non ancora salvata).
     pub cifrato: bool,
+    /// Il documento si è aperto con una password (non solo quella del proprietario): una copia
+    /// fatta dalla stampa del motore non l'avrà, e la stampa e il ritaglio lo dicono prima.
+    pub apre_con_password: bool,
 }
 
 impl Pdf {
@@ -128,6 +132,7 @@ impl Pdf {
             filigrana: d.marks().contains(&pdfcraft_engine::MarkKind::Watermark),
             numeri: d.marks().contains(&pdfcraft_engine::MarkKind::HeaderFooter),
             cifrato: d.security_summary().is_some(),
+            apre_con_password: d.password.is_some(),
         }
     }
 }
@@ -149,6 +154,12 @@ enum Comando<R> {
     /// La copia appiattita (commenti e campi nelle pagine) a chi la scrive, senza toccare il
     /// documento.
     Appiattita {
+        scrittura: Scrittura<R>,
+    },
+    /// La stampa del motore (stampa e «Ritaglia e ingrandisci», `crate::stampa`) a chi la scrive,
+    /// senza toccare il documento.
+    Stampa {
+        lavoro: Box<Lavoro>,
         scrittura: Scrittura<R>,
     },
     /// La copia di recupero: i byte del salvataggio incrementale, senza segnarli.
@@ -435,6 +446,14 @@ impl<R: Scritto> Motore<R> {
         self.manda_scrittura(Comando::Appiattita { scrittura })
     }
 
+    /// Prepara il PDF della stampa del motore per `lavoro` dal documento com'è adesso
+    /// ([`Pdf::stampato`]) e lo dà a `scrittura`, sul thread del motore. Il documento resta com'è;
+    /// l'esito arriva come una scrittura non segnata, o `NonScritta` col genere dell'errore (una
+    /// stampa vietata: «permessi del PDF»).
+    pub fn stampa(&mut self, lavoro: Lavoro, scrittura: Scrittura<R>) -> bool {
+        self.manda_scrittura(Comando::Stampa { lavoro: Box::new(lavoro), scrittura })
+    }
+
     /// I comandi finiti da prendere, in ordine; l'istantanea si aggiorna con loro.
     pub fn ricevi(&mut self) -> Vec<Fatto<R>> {
         let mut fatti = Vec::new();
@@ -612,6 +631,13 @@ fn esegui<R: Scritto>(pdf: &mut Pdf, pile: &mut Pile, comando: Comando<R>) -> (E
             Ok(byte) => {
                 let quanti = byte.len();
                 Evento::Scritta { esito: scrittura(&byte), segnata: false, byte: quanti }
+            }
+        },
+        Comando::Stampa { lavoro, scrittura } => match pdf.stampato(&lavoro) {
+            Err(e) => Evento::NonScritta { errore: genere_dell_errore(&e) },
+            Ok(byte) => {
+                let byte = Arc::new(byte);
+                Evento::Scritta { esito: scrittura(&byte), segnata: false, byte: byte.len() }
             }
         },
         Comando::Copia { lavoro } => match pdf.sessione.save_bytes(id) {

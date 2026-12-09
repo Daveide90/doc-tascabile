@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 use tascabile_files::{Recente, Tipo, cartella_tascabile, impronta};
+use tascabile_pdf::stampa::Lavoro;
 use tascabile_pdf::{Evento, Fatto, GenereModifica, Istantanea, Modifica, Scritto, Scrittura, Toccate};
 use tascabile_platform::diagnosi;
 use tascabile_touch::tema::{self, Carattere};
@@ -21,7 +22,10 @@ use tascabile_touch::{Dialogo, GrigliaStrumenti, Peso, RispostaDialogo, Tono, et
 use tascabile_word::salva::{self, Come, ErroreSalva, Salvato};
 
 use crate::schermo_pdf::{ANNULLA, PdfAperto};
-use crate::{Da, Errore, NON_CONDIVISO, NON_SALVATO, TascabileApp, adesso, home, scrivi_esito};
+use crate::{Da, Errore, NON_CONDIVISO, NON_SALVATO, NON_STAMPATO, TascabileApp, adesso, home, scrivi_esito};
+
+/// Un PDF che chi l'ha fatto non lascia stampare (permessi del PDF).
+pub(crate) const STAMPA_VIETATA: &str = "Chi ha creato questo PDF non permette di stamparlo.";
 
 /// Le voci del menu e i pulsanti della barra alta (per l'accessibilità e per le prove).
 pub(crate) const SALVA: &str = "Salva";
@@ -147,6 +151,8 @@ pub(crate) enum Strumento {
     Unisci,
     Dividi,
     Comprimi,
+    Stampa,
+    Ritaglia,
     EsportaWord,
     Proteggi,
     TogliProtezione,
@@ -160,7 +166,7 @@ pub(crate) enum Strumento {
 }
 
 impl Strumento {
-    const TUTTI: [Strumento; 25] = [
+    const TUTTI: [Strumento; 27] = [
         Strumento::ModificaTesto,
         Strumento::AggiungiTesto,
         Strumento::Immagine,
@@ -176,6 +182,8 @@ impl Strumento {
         Strumento::Unisci,
         Strumento::Dividi,
         Strumento::Comprimi,
+        Strumento::Stampa,
+        Strumento::Ritaglia,
         Strumento::EsportaWord,
         Strumento::Proteggi,
         Strumento::TogliProtezione,
@@ -193,8 +201,8 @@ impl Strumento {
         match self {
             ModificaTesto | AggiungiTesto | Immagine | RiconosciTesto | Forme | Link => Gruppo::Modifica,
             Firma | Evidenzia | Penna | Nota => Gruppo::CompilaEAnnota,
-            OrganizzaPagine | Ruota | Unisci | Dividi | Comprimi | EsportaWord | Proteggi | TogliProtezione | Oscura | Filigrana | NumeriDiPagina
-            | Scansiona => Gruppo::PagineEFile,
+            OrganizzaPagine | Ruota | Unisci | Dividi | Comprimi | Stampa | Ritaglia | EsportaWord | Proteggi | TogliProtezione | Oscura
+            | Filigrana | NumeriDiPagina | Scansiona => Gruppo::PagineEFile,
             Miniature | Indice | VaiAPagina => Gruppo::Leggi,
         }
     }
@@ -217,6 +225,8 @@ impl Strumento {
             Unisci => crate::pdf_pagine::UNISCI,
             Dividi => crate::pdf_pagine::DIVIDI,
             Comprimi => crate::pdf_pagine::COMPRIMI,
+            Stampa => crate::schermo_pdf::STAMPA,
+            Ritaglia => crate::pdf_ritaglio::RITAGLIA,
             EsportaWord => "Esporta in Word",
             Proteggi => crate::pdf_pagine::PROTEGGI,
             TogliProtezione => "Togli la protezione",
@@ -248,6 +258,8 @@ impl Strumento {
             Unisci => icone::MERGE,
             Dividi => icone::CALL_SPLIT,
             Comprimi => icone::COMPRESS,
+            Stampa => icone::PRINT,
+            Ritaglia => icone::CROP,
             EsportaWord => icone::DESCRIPTION,
             Proteggi => icone::LOCK,
             TogliProtezione => icone::LOCK_OPEN,
@@ -281,6 +293,8 @@ impl Strumento {
                 | Unisci
                 | Dividi
                 | Comprimi
+                | Stampa
+                | Ritaglia
                 | Proteggi
                 | TogliProtezione
                 | EsportaWord
@@ -296,8 +310,9 @@ impl Strumento {
 
     /// Cambia il documento: non c'è in un PDF che si può solo leggere.
     fn cambia(self) -> bool {
-        // Esporta in Word e Scansiona fanno un file nuovo: ci sono anche nei PDF da solo leggere.
-        self.gruppo() != Gruppo::Leggi && !matches!(self, Strumento::EsportaWord | Strumento::Scansiona)
+        // Esporta in Word, Scansiona e Ritaglia fanno un file nuovo, Stampa non scrive niente: ci sono
+        // anche nei PDF da solo leggere.
+        self.gruppo() != Gruppo::Leggi && !matches!(self, Strumento::EsportaWord | Strumento::Scansiona | Strumento::Stampa | Strumento::Ritaglia)
     }
 }
 
@@ -342,6 +357,12 @@ pub(crate) enum AzioneSalva {
     /// La copia definitiva (moduli, note, disegni e firme fissati nelle pagine) in
     /// Documents/Tascabile: il documento resta com'era.
     Definitiva,
+    /// «Stampa» (0.10.2): il documento com'è adesso, con le modifiche e i commenti, preparato dalla
+    /// stampa del motore in `condivisi/` e dato alla stampa di sistema. Il documento resta com'era.
+    Stampa,
+    /// «Ritaglia e ingrandisci» (0.10.2): un PDF nuovo in Documents/Tascabile, il documento resta
+    /// com'era.
+    Ritaglio,
 }
 
 impl AzioneSalva {
@@ -352,7 +373,15 @@ impl AzioneSalva {
             AzioneSalva::SalvaCopia => "salva una copia pdf",
             AzioneSalva::Condividi => "condividi pdf aperto",
             AzioneSalva::Definitiva => "copia definitiva pdf",
+            AzioneSalva::Stampa => "stampa pdf",
+            AzioneSalva::Ritaglio => "ritaglio pdf",
         }
+    }
+
+    /// Scrive un file per qualcun altro (condivisione, stampa) o un file nuovo, non il documento:
+    /// niente impronta nuova né recente da aggiornare.
+    fn fuori_dal_documento(self) -> bool {
+        matches!(self, AzioneSalva::Condividi | AzioneSalva::Definitiva | AzioneSalva::Stampa | AzioneSalva::Ritaglio)
     }
 }
 
@@ -540,7 +569,9 @@ impl TascabileApp {
         self.fogli_pdf.strumenti.chiudi();
         diagnosi(format!("pdf: strumento {}", s.nome().to_lowercase()));
         // Gli strumenti che fanno un altro file dal documento com'è: prima l'oscuramento in sospeso.
-        if matches!(s, Strumento::Unisci | Strumento::Dividi | Strumento::Comprimi | Strumento::EsportaWord) && self.oscura_da_applicare() {
+        if matches!(s, Strumento::Unisci | Strumento::Dividi | Strumento::Comprimi | Strumento::EsportaWord | Strumento::Stampa | Strumento::Ritaglia)
+            && self.oscura_da_applicare()
+        {
             return;
         }
         match s {
@@ -550,6 +581,8 @@ impl TascabileApp {
             Strumento::Unisci => self.apri_unisci_pdf(None),
             Strumento::Dividi => self.apri_dividi_pdf(),
             Strumento::Comprimi => self.apri_comprimi_pdf(),
+            Strumento::Stampa => self.stampa_pdf(),
+            Strumento::Ritaglia => self.apri_ritaglio_pdf(),
             Strumento::Proteggi => self.apri_proteggi_pdf(),
             Strumento::TogliProtezione => self.chiedi_togli_protezione_pdf(),
             Strumento::Miniature => self.apri_miniature(),
@@ -655,6 +688,38 @@ impl TascabileApp {
     /// modifiche?») si fa quello se il salvataggio riesce. Un salvataggio già in corso non se ne
     /// prende un altro: si aspetta lui.
     pub(crate) fn salva_pdf(&mut self, azione: AzioneSalva, dopo: Option<crate::Dopo>) {
+        self.scrivi_col_motore_pdf(azione, dopo, None);
+    }
+
+    /// «Stampa» (0.10.2): il documento com'è adesso alla stampa del motore, sul suo thread; il PDF
+    /// pronto va in `condivisi/` e da lì alla stampa di sistema (`scritto_pdf`).
+    pub(crate) fn stampa_pdf(&mut self) {
+        // Un PDF con la password: prima l'avviso, perché alla stampa va una copia senza (controllo
+        // di Neon del 9/12, punto 1). La risposta arriva in `pdf_ritaglio`.
+        if let Some(p) = self.pdf.as_mut()
+            && p.motore.stato().apre_con_password
+        {
+            diagnosi("stampa pdf: il pdf ha la password, si avvisa prima");
+            p.ritaglio.stampa_senza_password = true;
+            return;
+        }
+        self.stampa_pdf_confermata();
+    }
+
+    /// La stampa, dopo l'eventuale sì all'avviso della password.
+    pub(crate) fn stampa_pdf_confermata(&mut self) {
+        self.scrivi_col_motore_pdf(AzioneSalva::Stampa, None, Some(Lavoro::Stampa));
+    }
+
+    /// «Crea» di «Ritaglia e ingrandisci»: il ritaglio alla stampa del motore, il PDF nuovo in
+    /// Documents/Tascabile (`scritto_pdf`).
+    pub(crate) fn crea_ritaglio_pdf(&mut self, lavoro: Lavoro) {
+        self.scrivi_col_motore_pdf(AzioneSalva::Ritaglio, None, Some(lavoro));
+    }
+
+    /// I byte li prepara il motore sul suo thread (salvataggio, copia appiattita o stampa del
+    /// motore, che vuole `lavoro`) e li scrive lì.
+    fn scrivi_col_motore_pdf(&mut self, azione: AzioneSalva, dopo: Option<crate::Dopo>, lavoro: Option<Lavoro>) {
         // Coi rettangoli di Oscura non ancora applicati niente esce: nel file il testo c'è ancora.
         if self.oscura_da_applicare() {
             return;
@@ -667,6 +732,9 @@ impl TascabileApp {
                 p.dopo_il_salvataggio = dopo;
             }
             diagnosi(format!("{}: un salvataggio è già in corso, si aspetta", azione.etichetta()));
+            if matches!(azione, AzioneSalva::Stampa | AzioneSalva::Ritaglio) {
+                self.avviso_breve.avvisa("Sto ancora salvando: riprova fra un momento.");
+            }
             return;
         }
         let base = base_del_nome(&p.nome);
@@ -676,18 +744,30 @@ impl TascabileApp {
                 None => Destino::Copia { radice, base },
             },
             AzioneSalva::SalvaCopia => Destino::Copia { radice, base },
-            AzioneSalva::Condividi => Destino::Condivisi { cache, nome: nome_da_condividere(&p.nome) },
+            AzioneSalva::Condividi | AzioneSalva::Stampa => Destino::Condivisi { cache, nome: nome_da_condividere(&p.nome) },
             AzioneSalva::Definitiva => Destino::Copia { radice, base: tascabile_touch::tf!("{} definitivo", base) },
+            AzioneSalva::Ritaglio => {
+                let foglio = match &lavoro {
+                    Some(Lavoro::Ritaglio { foglio, .. }) => foglio.nome(),
+                    _ => "",
+                };
+                Destino::Copia { radice, base: tascabile_touch::tf!("{} - ritaglio {}", base, foglio) }
+            }
         };
         let scrittura: Scrittura<ScrittoPdf> = Box::new(move |byte: &Arc<Vec<u8>>| {
             let esito = scrivi_pdf(destino, byte);
-            let salvato = esito.is_ok() && !matches!(azione, AzioneSalva::Condividi | AzioneSalva::Definitiva);
+            let salvato = esito.is_ok() && !azione.fuori_dal_documento();
             let impronta = salvato.then(|| impronta(byte));
             let impronta_file = salvato.then(|| tascabile_files::ImprontaFile::di(byte));
             ScrittoPdf { azione, esito, impronta, impronta_file }
         });
-        let mandato = match azione {
-            AzioneSalva::Definitiva => p.motore.appiattita(scrittura),
+        let mandato = match (azione, lavoro) {
+            (AzioneSalva::Definitiva, _) => p.motore.appiattita(scrittura),
+            (AzioneSalva::Stampa | AzioneSalva::Ritaglio, Some(lavoro)) => p.motore.stampa(lavoro, scrittura),
+            (AzioneSalva::Stampa | AzioneSalva::Ritaglio, None) => {
+                diagnosi(format!("{}: senza il lavoro per la stampa del motore", azione.etichetta()));
+                return;
+            }
             _ => p.motore.scrivi(scrittura, azione != AzioneSalva::Condividi),
         };
         if !mandato {
@@ -695,6 +775,7 @@ impl TascabileApp {
             return;
         }
         p.dopo_il_salvataggio = dopo;
+        p.scrittura_chiesta = Some(azione);
         diagnosi(format!("{}: chiesto", azione.etichetta()));
     }
 
@@ -808,14 +889,33 @@ impl TascabileApp {
                     testo: "Non riesco ad annullare o ripetere: il PDF è rimasto com'era.".to_string(),
                 });
             }
-            Evento::Scritta { esito, segnata, byte } => self.scritto_pdf(esito, segnata, byte, ms),
+            Evento::Scritta { esito, segnata, byte } => {
+                if let Some(p) = self.pdf.as_mut() {
+                    p.scrittura_chiesta = None;
+                }
+                self.scritto_pdf(esito, segnata, byte, ms)
+            }
             Evento::NonScritta { errore } => {
                 diagnosi(format!("pdf: il motore non ha preparato i byte da salvare ({errore})"));
-                if let Some(p) = self.pdf.as_mut() {
+                let chiesta = self.pdf.as_mut().and_then(|p| {
                     p.dopo_il_salvataggio = None;
-                }
-                self.errore =
-                    Some(Errore { titolo: NON_SALVATO, testo: "Non riesco a salvare: il lettore dei PDF non ha preparato il file.".to_string() });
+                    p.scrittura_chiesta.take()
+                });
+                self.errore = Some(match (chiesta, errore) {
+                    (Some(AzioneSalva::Stampa), "permessi del PDF") => Errore { titolo: NON_STAMPATO, testo: STAMPA_VIETATA.to_string() },
+                    (Some(AzioneSalva::Stampa), _) => Errore {
+                        titolo: NON_STAMPATO,
+                        testo: "Non riesco a preparare la stampa: il lettore dei PDF non ha preparato il file.".to_string(),
+                    },
+                    (Some(AzioneSalva::Ritaglio), "permessi del PDF") => {
+                        Errore { titolo: crate::pdf_ritaglio::RITAGLIO_NON_FATTO, testo: crate::pdf_ritaglio::RITAGLIO_VIETATO.to_string() }
+                    }
+                    (Some(AzioneSalva::Ritaglio), _) => Errore {
+                        titolo: crate::pdf_ritaglio::RITAGLIO_NON_FATTO,
+                        testo: "Non riesco a fare il ritaglio: il lettore dei PDF non ha preparato il file.".to_string(),
+                    },
+                    _ => Errore { titolo: NON_SALVATO, testo: "Non riesco a salvare: il lettore dei PDF non ha preparato il file.".to_string() },
+                });
             }
             Evento::Copiata { esito } => self.copia_pdf_finita(esito, ms),
             Evento::Javascript { acceso } => diagnosi(if acceso { "pdf: calcoli del modulo accesi" } else { "pdf: calcoli del modulo spenti" }),
@@ -839,6 +939,11 @@ impl TascabileApp {
                     AzioneSalva::Definitiva => {
                         Errore { titolo: NON_SALVATO, testo: tascabile_touch::tf!("Non riesco a fare la copia definitiva: {}", e) }
                     }
+                    AzioneSalva::Stampa => Errore { titolo: NON_STAMPATO, testo: tascabile_touch::tf!("Non riesco a preparare la stampa: {}", e) },
+                    AzioneSalva::Ritaglio => Errore {
+                        titolo: crate::pdf_ritaglio::RITAGLIO_NON_FATTO,
+                        testo: tascabile_touch::tf!("Non riesco a salvare il ritaglio: {}", e),
+                    },
                     _ => Errore { titolo: NON_SALVATO, testo: tascabile_touch::tf!("Non riesco a salvare: {}", e) },
                 });
                 return;
@@ -846,6 +951,20 @@ impl TascabileApp {
         };
         if s.azione == AzioneSalva::Condividi {
             self.piattaforma.condividi_file(&r.percorso, "application/pdf", "Condividi il PDF");
+            return;
+        }
+        if s.azione == AzioneSalva::Stampa {
+            // Il nome del lavoro nella coda di stampa del telefono: quello del documento.
+            let nome = self.pdf.as_ref().map(|p| home::nome_da_mostrare(&p.nome, Tipo::Pdf).to_string()).unwrap_or_default();
+            diagnosi(format!("pdf: pronto per la stampa in {ms} ms, {byte} byte"));
+            self.piattaforma.stampa(&r.percorso, &nome);
+            return;
+        }
+        if s.azione == AzioneSalva::Ritaglio {
+            // Un file nuovo in Documents/Tascabile: il documento aperto resta quello di prima. La
+            // finestra «Ritaglio pronto» lo dice, con Stampa e Condividi.
+            diagnosi(format!("pdf: ritaglio fatto in {ms} ms, {byte} byte"));
+            self.ritaglio_pronto(r.percorso);
             return;
         }
         if s.azione == AzioneSalva::Definitiva {
@@ -974,6 +1093,8 @@ mod test {
                 "Unisci",
                 "Dividi",
                 "Comprimi",
+                "Stampa",
+                "Ritaglia e ingrandisci",
                 "Esporta in Word",
                 "Proteggi",
                 "Togli la protezione",

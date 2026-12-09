@@ -31,6 +31,8 @@ struct Finta {
     appunti: Option<String>,
     /// I link esterni aperti, per le prove (mai nella diagnosi).
     indirizzi: Vec<String>,
+    /// I PDF mandati alla stampa, col nome del lavoro, per le prove (mai nella diagnosi).
+    stampe: Vec<(PathBuf, String)>,
     /// Le foto chieste, e il canale da cui arriva l'esito che fanno arrivare le prove, come sul
     /// telefono.
     foto_chieste: Vec<FonteFoto>,
@@ -198,6 +200,22 @@ impl Piattaforma {
             return;
         }
         diagnosi(righe::condividi_file(percorso, mime));
+    }
+
+    /// Sul PC non c'è la stampa di sistema: resta la riga della diagnosi con la misura, e il PDF
+    /// col nome del lavoro si ricorda per le prove. Come sul telefono, solo da `condivisi/`.
+    pub fn stampa(&self, percorso: &Path, nome: &str) {
+        if !righe::dentro_condivisi(&self.cartella_cache(), percorso) {
+            diagnosi(righe::STAMPA_FUORI);
+            return;
+        }
+        diagnosi(righe::stampa(percorso));
+        self.finta.borrow_mut().stampe.push((percorso.to_path_buf(), nome.to_owned()));
+    }
+
+    /// Per le prove: i PDF mandati alla stampa, col nome del lavoro.
+    pub fn stampe(&self) -> Vec<(PathBuf, String)> {
+        self.finta.borrow().stampe.clone()
     }
 
     /// Un link esterno di un PDF, già confermato: sul telefono va al browser con un Intent di
@@ -894,6 +912,37 @@ mod test {
         let d = crate::diagnosi_testo();
         assert!(d.contains("] condividi file: application/pdf, file non leggibile (NotFound)\n"), "{d}");
         assert!(!d.contains("Assente"), "{d}");
+    }
+
+    #[test]
+    fn stampa_lascia_una_riga_con_la_misura_e_ricorda_il_pdf() {
+        let (p, _) = con_cartelle_di_prova("stampa");
+        let condivisi = p.cartella_cache().join("condivisi/1-0");
+        std::fs::create_dir_all(&condivisi).unwrap();
+        let file = condivisi.join("Etichetta Zanzibar.pdf");
+        std::fs::write(&file, vec![7u8; 23_456]).unwrap();
+        p.stampa(&file, "Etichetta Kilimangiaro");
+        let d = crate::diagnosi_testo();
+        assert!(d.contains("] stampa: pdf di 23456 byte alla stampa di sistema\n"), "{d}");
+        for parola in ["Etichetta", "Zanzibar", "Kilimangiaro", "prove-piattaforma"] {
+            assert!(!d.contains(parola), "«{parola}» nella diagnosi:\n{d}");
+        }
+        assert_eq!(p.stampe(), vec![(file, "Etichetta Kilimangiaro".to_string())]);
+    }
+
+    #[test]
+    fn stampa_solo_da_condivisi() {
+        // Come la condivisione: la stampa prende solo i PDF preparati in cache/condivisi/.
+        let (p, d) = con_cartelle_di_prova("stampa-fuori");
+        let documenti = d.join("radice/Documents");
+        std::fs::create_dir_all(&documenti).unwrap();
+        let fuori = documenti.join("Fuori Zanzibar.pdf");
+        std::fs::write(&fuori, vec![1u8; 4321]).unwrap();
+        p.stampa(&fuori, "Fuori");
+        let diagnosi = crate::diagnosi_testo();
+        assert!(diagnosi.contains("] stampa: fuori dalla cartella condivisi\n"), "{diagnosi}");
+        assert!(!diagnosi.contains("4321 byte"), "{diagnosi}");
+        assert!(p.stampe().is_empty());
     }
 
     #[test]

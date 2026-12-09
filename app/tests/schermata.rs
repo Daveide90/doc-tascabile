@@ -1508,6 +1508,52 @@ fn schermate_del_menu(h: &mut Harness<'_, TascabileApp>) {
     assert!(h.query_by_label(&tr("Firme digitali")).is_none());
 }
 
+/// «Ritaglia e ingrandisci» (0.10.2): il riquadro attorno alla parte stampata, col velo fuori e i
+/// due pallini (pdf-ritaglio.png), il foglio delle scelte (pdf-ritaglio-foglio.png) e la finestra
+/// del ritaglio pronto (pdf-ritaglio-pronto.png). Il PDF del ritaglio poi si toglie, perché le
+/// schermate dopo non lo trovino nella memoria finta.
+fn schermate_del_ritaglio(prova: &Path, h: &mut Harness<'_, TascabileApp>) {
+    h.get_by_label(&tr("Menu")).click();
+    passi(h, 6);
+    h.get_by_label(&tr("Ritaglia e ingrandisci")).click();
+    passi(h, 4);
+    let prima = h.state().riquadro_del_ritaglio().expect("il riquadro c'è").1;
+    finche(h, 20, "il riquadro attorno alla parte stampata", |a| a.riquadro_del_ritaglio().is_some_and(|(_, r)| r != prima));
+    passi(h, 4);
+    aspetta_le_immagini(h);
+    h.get_by_label(&tr("Sposta il riquadro col dito, o tiralo da un pallino"));
+    let img = salva(h, "pdf-ritaglio");
+    // Il velo scuro sulla pagina fuori dal riquadro.
+    let velati = img.pixels().filter(|p| p.0[0] < 160 && p.0[0] > 60 && p.0[0].abs_diff(p.0[1]) < 6 && p.0[1].abs_diff(p.0[2]) < 6).count();
+    assert!(velati > 20_000, "manca il velo fuori dal riquadro: {velati} pixel");
+    h.get_by_label(&tr("Ingrandisci")).click();
+    passi(h, 12);
+    // Il titolo della sezione è in maiuscolo (`etichetta_sezione`).
+    h.get_by_label(&tr("Su che foglio").to_uppercase());
+    salva(h, "pdf-ritaglio-foglio");
+    h.get_by_label(&tr("Crea")).click();
+    passi(h, 2);
+    h.state_mut().aspetta_il_motore_pdf();
+    passi(h, 12);
+    h.get_by_label(&tr("Ritaglio pronto"));
+    salva(h, "pdf-ritaglio-pronto");
+    h.key_press(egui::Key::BrowserBack);
+    passi(h, 12);
+    assert!(h.query_by_label(&tr("Ritaglio pronto")).is_none());
+    let cartella = prova.join("radice/Documents/Tascabile");
+    let ritagli: Vec<_> = std::fs::read_dir(&cartella)
+        .unwrap()
+        .flatten()
+        .filter(|f| f.file_name().to_string_lossy().starts_with("Consenso informato da firmare - "))
+        .collect();
+    assert_eq!(ritagli.len(), 1, "il ritaglio non è in Documents/Tascabile");
+    for f in ritagli {
+        std::fs::remove_file(f.path()).unwrap();
+    }
+    // La cartella, se l'ha creata il ritaglio, se ne va con lui (solo se vuota).
+    let _ = std::fs::remove_dir(&cartella);
+}
+
 /// Un PDF con password arrivato con «Apri con» (pdf-password.png): il dialogo sopra la Home, con
 /// la tastiera aperta (l'immagine finisce dove comincia), dopo una password sbagliata: il campo
 /// vuoto col fuoco e «Password sbagliata» in rosso (riscrivendo se ne va). Poi qualche lettera
@@ -1604,6 +1650,7 @@ fn schermate_del_pdf(prova: &Path) {
     let modulo = tascabile_pdf::prova::modulo();
     schermata_della_selezione(&mut h, &modulo);
     schermate_del_menu(&mut h);
+    schermate_del_ritaglio(prova, &mut h);
 
     // La ricerca al posto della barra alta (pdf-cerca.png): «trattamento» battuto con la tastiera
     // finta, poi la tastiera chiusa con Indietro, per vedere i risultati e la barra in fondo.

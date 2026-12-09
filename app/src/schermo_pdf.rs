@@ -49,6 +49,8 @@ use tascabile_touch::t;
 pub(crate) const INDIETRO: &str = "Indietro";
 pub(crate) const MENU: &str = "Menu";
 pub(crate) const CONDIVIDI: &str = "Condividi";
+/// «Stampa» (0.10.2): nella barra in alto, nel menu e negli Strumenti; anche in Word e nelle Slide.
+pub(crate) const STAMPA: &str = "Stampa";
 /// La voce del menu che fa la copia per chi la riceve: moduli, note, disegni e firme diventano
 /// parte della pagina. Fino alla 0.8.1 era «Copia appiattita» (l'autore il 28/10: «che vuol dire pdf
 /// piatto?»): ora il foglio spiega prima che cosa fa, e il pulsante la crea.
@@ -233,6 +235,11 @@ pub(crate) struct PdfAperto {
     pub(crate) annota: crate::pdf_annota::StatoAnnota,
     /// «Pagine e file» (P6): la griglia di Organizza pagine, Unisci, Dividi, Proteggi.
     pub(crate) pagine: crate::pdf_pagine::StatoPagine,
+    /// «Ritaglia e ingrandisci» (0.10.2): il riquadro sulla pagina e il ritaglio appena fatto.
+    pub(crate) ritaglio: crate::pdf_ritaglio::StatoRitaglio,
+    /// La scrittura mandata al motore e non ancora tornata (ce n'è una alla volta): per dire il
+    /// messaggio giusto se il motore non prepara i byte (una stampa vietata non è «non salvato»).
+    pub(crate) scrittura_chiesta: Option<AzioneSalva>,
 }
 
 /// Un PDF che chiede la password: i byte già letti (si riprova senza rileggere il file), il
@@ -289,6 +296,8 @@ pub(crate) struct FogliPdf {
     pub(crate) dividi: FoglioDalFondo,
     pub(crate) comprimi: FoglioDalFondo,
     pub(crate) proteggi: FoglioDalFondo,
+    /// «Ritaglia e ingrandisci» (0.10.2): il foglio, le pagine e «Crea».
+    pub(crate) ritaglio: FoglioDalFondo,
     /// «Vai a pagina» era aperto al frame prima: se si chiude toccando fuori, il campo lascia la
     /// tastiera.
     vai_prima: bool,
@@ -321,6 +330,7 @@ impl FogliPdf {
             dividi: FoglioDalFondo::new(egui::Id::new("foglio_dividi_pdf")),
             comprimi: FoglioDalFondo::new(egui::Id::new("foglio_comprimi_pdf")),
             proteggi: FoglioDalFondo::new(egui::Id::new("foglio_proteggi_pdf")),
+            ritaglio: FoglioDalFondo::new(egui::Id::new("foglio_ritaglio_pdf")),
             vai_prima: false,
         }
     }
@@ -349,6 +359,7 @@ impl FogliPdf {
         self.dividi.chiudi();
         self.comprimi.chiudi();
         self.proteggi.chiudi();
+        self.ritaglio.chiudi();
     }
 }
 
@@ -357,6 +368,7 @@ enum Azione {
     Annulla,
     Ripeti,
     Cerca,
+    Stampa,
     Menu,
     Modo(ModoPdf),
     Strumenti,
@@ -546,6 +558,8 @@ impl TascabileApp {
                     modifica: Default::default(),
                     annota: Default::default(),
                     pagine: Default::default(),
+                    ritaglio: Default::default(),
+                    scrittura_chiesta: None,
                 });
                 self.vai(Schermata::Pdf);
                 self.controlla_i_calcoli_pdf();
@@ -723,6 +737,7 @@ impl TascabileApp {
             let storia = stato.annulla || stato.ripeti;
             let (annulla, ripeti) = (stato.annulla, stato.ripeti);
             let ripeti_nella_barra = storia && zona.width() >= RIPETI_NEL_MENU_SOTTO;
+            let stampa_nella_barra = !storia;
             // Un modulo dice quanti campi restano da compilare (bozzetto 7).
             let campi = stato.campi.iter().any(|c| c.compilabile()).then(|| da_compilare_detto(tascabile_pdf::da_compilare(&stato.campi)));
             let (sotto, salvato) = if stato.modificato || p.copia.recuperato {
@@ -762,15 +777,22 @@ impl TascabileApp {
                     if ripeti_nella_barra {
                         b = b.azione(PulsanteIcona::new(icone::REDO, RIPETI_MODIFICA).spento(!ripeti));
                     }
+                    // La stampante (0.10.2) solo quando non ci sono Annulla e Ripeti: con loro a
+                    // 372 dp il nome del documento non si leggerebbe più; resta nel menu.
+                    if stampa_nella_barra {
+                        b = b.azione(PulsanteIcona::new(icone::PRINT, STAMPA));
+                    }
                     b.azione(PulsanteIcona::new(icone::SEARCH, CERCA)).azione(PulsanteIcona::new(icone::MORE_VERT, MENU)).mostra(ui)
                 })
                 .inner;
             indietro = r.indietro;
             let primo = usize::from(storia) + usize::from(ripeti_nella_barra);
+            let cerca = primo + usize::from(stampa_nella_barra);
             azione = match r.azione {
                 Some(0) if storia => Some(Azione::Annulla),
                 Some(1) if ripeti_nella_barra => Some(Azione::Ripeti),
-                Some(i) if i == primo => Some(Azione::Cerca),
+                Some(i) if stampa_nella_barra && i == primo => Some(Azione::Stampa),
+                Some(i) if i == cerca => Some(Azione::Cerca),
                 Some(_) => Some(Azione::Menu),
                 None => None,
             };
@@ -778,7 +800,10 @@ impl TascabileApp {
         // In fondo la barra dei modi; mentre si scrive un campo, la barra della scrittura (sulla
         // tastiera se è aperta).
         let scrive = p.compila.scrittura.is_some();
-        let voci = (!tastiera && !scrive && !organizza).then(|| BarraVoci::posto(zona));
+        // Col riquadro del ritaglio sulla pagina la sua barra prende il posto di quella dei modi, e
+        // il dito non scorre né segue i link: sposta il riquadro.
+        let ritaglio = p.ritaglio.attivo();
+        let voci = (!tastiera && !scrive && !organizza && !ritaglio).then(|| BarraVoci::posto(zona));
         // Un testo della pagina nel modo Modifica si scrive lì dov'è, senza la barra.
         let sulla_pagina = crate::pdf_modifica::posto_sulla_pagina(p, ui.ctx(), zona).is_some();
         let barra_scrittura = (scrive && !sulla_pagina).then(|| Self::posto_barra_scrittura(zona, tastiera));
@@ -795,8 +820,8 @@ impl TascabileApp {
         // Nel modo Annota la barra della selezione segna il testo; la penna disegna invece di
         // scorrere; nel modo Modifica un link si sceglie invece di seguirlo.
         p.lettore.azioni_della_selezione((p.modo == ModoPdf::Annota).then(|| crate::pdf_annota::azioni_marca(p.annota.colore_marca)));
-        p.lettore.dito_scorre(!p.annota.disegna(p.modo) && !p.modifica.disegna(p.modo));
-        p.lettore.segue_link(p.modo != ModoPdf::Modifica);
+        p.lettore.dito_scorre(!p.annota.disegna(p.modo) && !p.modifica.disegna(p.modo) && !ritaglio);
+        p.lettore.segue_link(p.modo != ModoPdf::Modifica && !ritaglio);
         let pagine = Rect::from_min_max(pos2(zona.left(), barra.bottom()), zona.max);
         let compila = p.modo == ModoPdf::Compila;
         let esito = ui.scope_builder(UiBuilder::new().max_rect(pagine), |ui| p.lettore.mostra(ui)).inner;
@@ -812,7 +837,9 @@ impl TascabileApp {
             ui.ctx().request_repaint_after(resta);
         }
         let modo = self.pdf.as_ref().map(|p| p.modo);
-        if compila {
+        if ritaglio {
+            self.mostra_ritaglio(ui, pagine);
+        } else if compila {
             self.mostra_compila(ui, pagine, sopra, esito.tocco);
         } else if modo == Some(ModoPdf::Modifica) {
             self.mostra_modifica(ui, pagine, sopra, esito.tocco);
@@ -855,6 +882,7 @@ impl TascabileApp {
             Some(Azione::Annulla) => self.annulla_pdf(),
             Some(Azione::Ripeti) => self.ripeti_pdf(),
             Some(Azione::Cerca) => self.apri_ricerca_pdf(),
+            Some(Azione::Stampa) => self.stampa_pdf(),
             Some(Azione::Menu) => {
                 diagnosi("menu del pdf: aperto");
                 self.menu_pdf = true;
@@ -1069,8 +1097,9 @@ impl TascabileApp {
         }
     }
 
-    /// Il menu del lettore, come quello dell'Editor: Salva, Salva una copia, Condividi, Esporta in
-    /// Word, Copia definitiva, il timestamp; Miniature, Vai a pagina, Indice, Ruota le pagine;
+    /// Il menu del lettore, come quello dell'Editor: Salva, Salva una copia, Copia definitiva;
+    /// Condividi, Stampa, Esporta in Word, il timestamp; Miniature, Vai a pagina, Indice, Ruota le
+    /// pagine, Ritaglia e ingrandisci;
     /// Informazioni sul documento. Su un telefono stretto, in cima, Ripeti quando all'apertura c'era da ripetere.
     fn mostra_menu_pdf(&mut self, ctx: &egui::Context, zona: Rect) {
         if !self.menu_pdf {
@@ -1091,6 +1120,7 @@ impl TascabileApp {
             .voce_rossa(icone::PICTURE_AS_PDF, COPIA_DEFINITIVA, SPIEGA_COPIA_DEFINITIVA)
             .separatore()
             .voce(icone::SHARE, CONDIVIDI)
+            .voce(icone::PRINT, STAMPA)
             .voce(icone::DESCRIPTION, crate::pdf_ocr::ESPORTA_WORD)
             .voce(icone::SCHEDULE, data)
             .separatore()
@@ -1098,6 +1128,7 @@ impl TascabileApp {
             .voce(icone::NUMBERS, VAI_A_PAGINA)
             .voce(icone::TOC, INDICE)
             .voce(icone::ROTATE_RIGHT, crate::pdf_pagine::RUOTA_LE_PAGINE)
+            .voce(icone::CROP, crate::pdf_ritaglio::RITAGLIA)
             .separatore()
             .voce(icone::INFO, INFORMAZIONI)
             .mostra(ctx, pos2(zona.right() - MENU_DESTRA, zona.top() + MENU_SOTTO));
@@ -1117,13 +1148,15 @@ impl TascabileApp {
             SceltaMenu::Voce(1) => self.salva_pdf(AzioneSalva::SalvaCopia, None),
             SceltaMenu::Voce(2) => self.apri_copia_definitiva(),
             SceltaMenu::Voce(3) => self.condividi_pdf_aperto(),
-            SceltaMenu::Voce(4) => self.esporta_word_pdf(ctx),
-            SceltaMenu::Voce(5) => self.data_dal_menu(ctx),
-            SceltaMenu::Voce(6) => self.apri_miniature(),
-            SceltaMenu::Voce(7) => self.apri_vai_a_pagina(),
-            SceltaMenu::Voce(8) => self.apri_indice_pdf(),
-            SceltaMenu::Voce(9) => self.apri_ruota_pdf(),
-            SceltaMenu::Voce(10) => self.apri_informazioni_pdf(),
+            SceltaMenu::Voce(4) => self.stampa_pdf(),
+            SceltaMenu::Voce(5) => self.esporta_word_pdf(ctx),
+            SceltaMenu::Voce(6) => self.data_dal_menu(ctx),
+            SceltaMenu::Voce(7) => self.apri_miniature(),
+            SceltaMenu::Voce(8) => self.apri_vai_a_pagina(),
+            SceltaMenu::Voce(9) => self.apri_indice_pdf(),
+            SceltaMenu::Voce(10) => self.apri_ruota_pdf(),
+            SceltaMenu::Voce(11) => self.apri_ritaglio_pdf(),
+            SceltaMenu::Voce(12) => self.apri_informazioni_pdf(),
             _ => {}
         }
     }
@@ -1406,6 +1439,7 @@ impl TascabileApp {
         self.mostra_foglio_vai(ctx);
         self.mostra_foglio_info_pdf(ctx);
         self.mostra_ruota_pdf(ctx);
+        self.mostra_fogli_ritaglio(ctx);
         self.mostra_foglio_definitiva(ctx);
         self.mostra_foglio_strumenti_pdf(ctx);
         self.mostra_fogli_compila(ctx);

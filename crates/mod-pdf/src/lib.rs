@@ -22,6 +22,7 @@ pub mod ricerca;
 mod ritocco;
 pub mod scansione;
 pub mod selezione;
+pub mod stampa;
 mod stendi;
 pub mod tratto;
 

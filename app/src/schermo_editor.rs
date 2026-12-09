@@ -85,12 +85,13 @@ enum VoceMenu {
     Informazioni,
 }
 
-const VOCI_MENU: [VoceMenu; 12] = [
+const VOCI_MENU: [VoceMenu; 13] = [
     VoceMenu::File(Comando::Salva),
     VoceMenu::File(Comando::SalvaCopia),
     VoceMenu::Rinomina,
     VoceMenu::File(Comando::EsportaPdf),
     VoceMenu::File(Comando::Condividi),
+    VoceMenu::File(Comando::Stampa),
     VoceMenu::Data,
     VoceMenu::Trova,
     VoceMenu::Indice,
@@ -492,6 +493,7 @@ impl TascabileApp {
             .voce(icone::DRIVE_FILE_RENAME_OUTLINE, crate::rinomina::RINOMINA)
             .voce(icone::PICTURE_AS_PDF, "Esporta in PDF")
             .voce(icone::SHARE, "Condividi")
+            .voce(icone::PRINT, crate::schermo_pdf::STAMPA)
             .voce(icone::SCHEDULE, data)
             .separatore()
             .voce(icone::FIND_IN_PAGE, "Trova")

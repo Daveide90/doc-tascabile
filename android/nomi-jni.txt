@@ -16,6 +16,7 @@ Lit/tascabile/app/MainActivity; nativeSchermoEsterno (II)V native
 Lit/tascabile/app/MainActivity; tascabileSetIme (Ljava/lang/String;IIJ)V
 Lit/tascabile/app/MainActivity; tascabileNomeUri (Landroid/net/Uri;)Ljava/lang/String;
 Lit/tascabile/app/MainActivity; tascabileCondividiFile (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+Lit/tascabile/app/MainActivity; tascabileStampa (Ljava/lang/String;Ljava/lang/String;)V
 Lit/tascabile/app/MainActivity; tascabileCondividiTesto (Ljava/lang/String;Ljava/lang/String;)V
 Lit/tascabile/app/MainActivity; tascabileCopy (Ljava/lang/String;)V
 Lit/tascabile/app/MainActivity; tascabilePaste ()Ljava/lang/String;

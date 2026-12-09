@@ -412,6 +412,29 @@ impl Piattaforma {
         });
     }
 
+    /// Un PDF già pronto in `cartella_cache()/condivisi/` alla stampa di sistema
+    /// (`MainActivity.tascabileStampa`: PrintManager con un adattatore che copia il file e lo
+    /// cancella a fine stampa). `nome` è il nome del lavoro nella coda di stampa del telefono.
+    /// Nella diagnosi la misura, mai il nome. Come per la condivisione, solo da `condivisi/`.
+    pub fn stampa(&self, percorso: &Path, nome: &str) {
+        if !righe::dentro_condivisi(&self.cartella_cache(), percorso) {
+            diagnosi(righe::STAMPA_FUORI);
+            return;
+        }
+        diagnosi(righe::stampa(percorso));
+        let (percorso, nome) = (percorso.to_string_lossy().into_owned(), nome.to_owned());
+        self.on_activity(move |env, activity| {
+            let (p, n) = (env.new_string(&percorso)?, env.new_string(&nome)?);
+            env.call_method(
+                activity,
+                jni_str!("tascabileStampa"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                &[JValue::Object(&p), JValue::Object(&n)],
+            )?;
+            Ok(())
+        });
+    }
+
     /// Un link esterno di un PDF, già confermato da chi legge, all'app di sistema che lo apre (di
     /// solito il browser) con un Intent `ACTION_VIEW` (`MainActivity.tascabileApriIndirizzo`):
     /// la pagina la apre un'altra app (la rete di Tascabile serve solo al timestamp). Solo pagine

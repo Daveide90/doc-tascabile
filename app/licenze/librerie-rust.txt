@@ -191,9 +191,10 @@ ctutils 0.4.6 · Apache-2.0 OR MIT
 cursor-icon 1.2.0 · MIT OR Apache-2.0 OR Zlib
   Copyright 2023 Kirill Chibisov
   Copyright (c) 2023 Kirill Chibisov
-curve25519-dalek 5.0.0 · BSD-3-Clause
+curve25519-dalek 5.1.0 · BSD-3-Clause
   Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved
   Copyright (c) 2016-2021 Henry de Valence. All rights reserved
+  Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved
 dashmap 6.2.1 · MIT
   Copyright (c) 2019 Acrimon
 deckcraft-anim 0.10.0 · MIT OR Apache-2.0
@@ -974,7 +975,7 @@ serde_core 1.0.229 · MIT OR Apache-2.0
   Autori: Erick Tryzelaar, David Tolnay
 serde_derive 1.0.229 · MIT OR Apache-2.0
   Autori: Erick Tryzelaar, David Tolnay
-serde_json 1.0.154 · MIT OR Apache-2.0
+serde_json 1.0.157 · MIT OR Apache-2.0
   Gli autori di serde_json
 sha1 0.11.0 · MIT OR Apache-2.0
   Copyright (c) 2016-2026 The RustCrypto Project Developers
@@ -1898,10 +1899,11 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ============================================================
-Licenza di: curve25519-dalek 5.0.0
+Licenza di: curve25519-dalek 5.1.0
 
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are

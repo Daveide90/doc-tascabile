@@ -140,6 +140,9 @@ impl SlideAperte {
 struct Esportazione {
     esito: Receiver<Result<Vec<u8>, ErrorePdf>>,
     con_note: bool,
+    /// Per la stampa (0.10.2): il PDF va in `condivisi/` e alla stampa di sistema, non in
+    /// Documents/Tascabile.
+    stampa: bool,
     inizio: Instant,
 }
 
@@ -454,6 +457,7 @@ impl TascabileApp {
         let scelta = Menu::new(egui::Id::new("menu_slide"))
             .primo(icone::SLIDESHOW, PRESENTA_DALL_INIZIO)
             .voce(icone::SHARE, CONDIVIDI)
+            .voce(icone::PRINT, crate::schermo_pdf::STAMPA)
             .voce(icone::SCHEDULE, data)
             .separatore()
             .voce(icone::PICTURE_AS_PDF, ESPORTA_PDF)
@@ -466,9 +470,10 @@ impl TascabileApp {
         match scelta {
             SceltaMenu::Voce(0) => self.presenta(true),
             SceltaMenu::Voce(1) => self.condividi_presentazione(),
-            SceltaMenu::Voce(2) => self.data_dal_menu(ctx),
-            SceltaMenu::Voce(3) => self.esporta_pdf_slide(false),
-            SceltaMenu::Voce(4) => self.esporta_pdf_slide(true),
+            SceltaMenu::Voce(2) => self.prepara_pdf_slide(false, true),
+            SceltaMenu::Voce(3) => self.data_dal_menu(ctx),
+            SceltaMenu::Voce(4) => self.prepara_pdf_slide(false, false),
+            SceltaMenu::Voce(5) => self.prepara_pdf_slide(true, false),
             _ => {}
         }
     }
@@ -488,9 +493,10 @@ impl TascabileApp {
         }
     }
 
-    /// «Esporta in PDF» e «PDF con le note»: il PDF si prepara sul thread `slide-pdf`; quando è
-    /// pronto va in Documents/Tascabile (`passo_pdf_slide`).
-    fn esporta_pdf_slide(&mut self, con_note: bool) {
+    /// «Esporta in PDF», «PDF con le note» e «Stampa»: il PDF si prepara sul thread `slide-pdf`;
+    /// quando è pronto va in Documents/Tascabile, o per la stampa in `condivisi/` e alla stampa di
+    /// sistema (`passo_pdf_slide`).
+    fn prepara_pdf_slide(&mut self, con_note: bool, stampa: bool) {
         let Some(s) = self.slide.as_mut() else { return };
         if s.esportazione.is_some() {
             return;
@@ -503,7 +509,7 @@ impl TascabileApp {
             risveglio();
         };
         match std::thread::Builder::new().name("slide-pdf".into()).spawn(lavoro) {
-            Ok(_) => s.esportazione = Some(Esportazione { esito, con_note, inizio: Instant::now() }),
+            Ok(_) => s.esportazione = Some(Esportazione { esito, con_note, stampa, inizio: Instant::now() }),
             Err(e) => diagnosi(format!("slide: pdf non esportato, thread non partito ({:?})", e.kind())),
         }
     }
@@ -529,6 +535,18 @@ impl TascabileApp {
             }
         };
         let base = home::nome_da_mostrare(&s.nome, Tipo::Presentazione).to_string();
+        if e.stampa {
+            let esito = salva::byte_in_condivisi(&format!("{base}.pdf"), &byte, &self.piattaforma.cartella_cache());
+            crate::scrivi_esito("stampa slide", "pdf", &esito);
+            match esito {
+                Ok(r) => self.piattaforma.stampa(&r.percorso, &base),
+                Err(errore) => {
+                    let testo = tascabile_touch::tf!("Non riesco a preparare la stampa: {}", errore);
+                    self.errore = Some(Errore { titolo: crate::NON_STAMPATO, testo });
+                }
+            }
+            return;
+        }
         let base = if e.con_note { format!("{base} - {}", t("note")) } else { base };
         let cartella = tascabile_files::cartella_tascabile(&self.piattaforma.radice_archivio());
         let scritto = std::fs::create_dir_all(&cartella).and_then(|_| salva::scrivi_nuovo(&cartella, &base, "pdf", &byte));

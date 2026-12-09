@@ -855,6 +855,7 @@ mod righe {
     pub(crate) const TASTIERA_CHIUDI: &str = "tastiera: richiesta di chiuderla";
     /// Un file da condividere che non sta in `cartella_cache()/condivisi/`: non si condivide.
     pub(crate) const CONDIVIDI_FUORI: &str = "condividi file: fuori dalla cartella condivisi";
+    pub(crate) const STAMPA_FUORI: &str = "stampa: fuori dalla cartella condivisi";
 
     /// Come FileProvider (res/xml/percorsi_condivisi.xml), che lancia IllegalArgumentException
     /// per tutto il resto: si condivide solo da `condivisi/` dentro la cache. I percorsi si
@@ -915,6 +916,14 @@ mod righe {
             Err(e) => format!("file non leggibile ({:?})", e.kind()),
         };
         format!("condividi file: {mime}, {misura}")
+    }
+
+    /// La misura del PDF da stampare: il nome (nel percorso e del lavoro di stampa) no.
+    pub(crate) fn stampa(percorso: &Path) -> String {
+        match std::fs::metadata(percorso) {
+            Ok(m) => format!("stampa: pdf di {} byte alla stampa di sistema", m.len()),
+            Err(e) => format!("stampa: file non leggibile ({:?})", e.kind()),
+        }
     }
 
     pub(crate) fn condividi_testo(testo: &str) -> String {

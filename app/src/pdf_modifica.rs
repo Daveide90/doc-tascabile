@@ -122,7 +122,7 @@ const PASSO_MISURA: f32 = 2.0;
 /// La presa sul bordo destro del paragrafo che si scrive, per allargarlo.
 pub(crate) const ALLARGA_SCRITTURA: &str = "Allarga il riquadro";
 /// La maniglia dell'oggetto scelto, come quella dei segni di Fill & Sign.
-const MANIGLIA: f32 = 7.0;
+pub(crate) const MANIGLIA: f32 = 7.0;
 const FUORI_DALL_ANGOLO: f32 = 12.0;
 const PRESA_MANIGLIA: f32 = 28.0;
 /// Il tocco prende un oggetto anche un poco fuori dal suo riquadro: tanti dp per lato.
@@ -134,8 +134,8 @@ const FONDO_SPOSTA: Color32 = Color32::from_rgba_unmultiplied_const(35, 70, 160,
 /// dito le prende fino a tanti dp dal centro. Un bersaglio di 32 dp, poco più di quello delle
 /// altre maniglie (`PRESA_MANIGLIA`) e non di più: un rettangolo nuovo che comincia vicino a quello
 /// scelto deve restare un rettangolo nuovo.
-const FUORI_OSCURA: f32 = 8.0;
-const PRESA_OSCURA: f32 = 16.0;
+pub(crate) const FUORI_OSCURA: f32 = 8.0;
+pub(crate) const PRESA_OSCURA: f32 = 16.0;
 /// Un rettangolo di Oscura non diventa più piccolo di tanti pt per lato.
 const MINIMO_OSCURA: f32 = 2.0;
 /// I segni dell'oscuramento prima di applicarlo: il nero e il bordo rosso del motore.
@@ -227,7 +227,7 @@ pub(crate) fn maniglie_oscura(r: Rect) -> [Pos2; 2] {
 }
 
 /// Il rettangolo `prima` (pt) spostato di `d` pt, tenuto dentro la pagina larga e alta `pagina`.
-fn spostato_oscura(prima: [f32; 4], d: Vec2, pagina: Vec2) -> [f32; 4] {
+pub(crate) fn spostato_oscura(prima: [f32; 4], d: Vec2, pagina: Vec2) -> [f32; 4] {
     let dx = d.x.min((pagina.x - prima[2]).max(0.0)).max((-prima[0]).min(0.0));
     let dy = d.y.min((pagina.y - prima[3]).max(0.0)).max((-prima[1]).min(0.0));
     [prima[0] + dx, prima[1] + dy, prima[2] + dx, prima[3] + dy]
@@ -236,7 +236,7 @@ fn spostato_oscura(prima: [f32; 4], d: Vec2, pagina: Vec2) -> [f32; 4] {
 /// Il rettangolo `prima` (pt) con un angolo spostato di `d` pt, quello in alto a sinistra o quello
 /// in basso a destra: l'angolo di fronte resta fermo, quello che si muove non esce dalla pagina
 /// e non scavalca quello fermo.
-fn misurato_oscura(prima: [f32; 4], in_alto: bool, d: Vec2, pagina: Vec2) -> [f32; 4] {
+pub(crate) fn misurato_oscura(prima: [f32; 4], in_alto: bool, d: Vec2, pagina: Vec2) -> [f32; 4] {
     let mut r = prima;
     if in_alto {
         r[0] = (prima[0] + d.x).min(prima[2] - MINIMO_OSCURA).max(0.0);
@@ -402,7 +402,7 @@ fn tratteggia(painter: &egui::Painter, r: Rect) {
 }
 
 /// Un rettangolo coi lati in ordine da due punti.
-fn da_due_punti(a: Pos2, b: Pos2) -> Rect {
+pub(crate) fn da_due_punti(a: Pos2, b: Pos2) -> Rect {
     Rect::from_two_pos(a, b)
 }
 

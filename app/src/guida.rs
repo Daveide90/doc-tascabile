@@ -46,7 +46,9 @@ pub(crate) const PARTI: [(&str, &str); 11] = [
          sbianca col dito macchie e ombre. Nel menu i salvataggi sono tre: Salva, Salva una copia (un altro file, che si \
          può ancora modificare) e, in rosso, Copia definitiva: una copia da mandare dove moduli, note e firme diventano \
          parte della pagina e non si modificano più; il tuo PDF resta com'è. La firma col dito ha tre tratti, stilografica, \
-         penna e pennarello, nero o blu.",
+         penna e pennarello, nero o blu. Stampa (la stampante in alto, o nel menu) apre la stampa del telefono. Ritaglia e \
+         ingrandisci (nel menu e in Strumenti) fa di un riquadro della pagina, per esempio un'etichetta, un PDF nuovo grande \
+         quanto un foglio A4, A3, A5 o 10×15 cm.",
     ),
     (
         "Word",
