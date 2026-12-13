@@ -318,6 +318,13 @@
             </intent-filter>
         </activity>
 
+        <!-- La sveglia che svuota gli appunti due minuti dopo una copia, anche con l'app in
+             sottofondo o chiusa (audit del 27/11, E5). Non esportato: la manda solo Android per
+             conto dell'app. Sveglia non esatta e che non accende il telefono: nessun permesso. -->
+        <receiver
+            android:name=".MainActivity$SvuotaAppunti"
+            android:exported="false" />
+
         <!-- Condivisione (documento, PDF, diagnosi): URI content:// solo per i file di
              getCacheDir()/condivisi/, con permesso di lettura dato a chi li riceve; e per il file
              della foto della firma in getCacheDir()/foto/, con permesso di scrittura dato alla

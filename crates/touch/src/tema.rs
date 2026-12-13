@@ -298,6 +298,9 @@ pub const FORMATO_SULLA_TASTIERA: f32 = 52.0;
 pub const CONTESTO: f32 = 52.0;
 /// La barra flottante con le voci a icona e nome del lettore PDF (`.modi`).
 pub const VOCI: f32 = 64.0;
+/// L'altezza della barra in basso della Home, con «Inizio» e «File» (piano del gestore dei file,
+/// compito 12): la pillola dell'icona, il nome sotto, il margine per il dito.
+pub const BARRA_IN_BASSO: f32 = 64.0;
 /// La larghezza del menu (`.menu`).
 pub const MENU: f32 = 252.0;
 /// Una voce del menu (`.menu .m`).
@@ -755,17 +758,7 @@ mod test {
     /// per il testo (criterio 1.4.3, livello AA), 3:1 per icone e testi grandi sui fondi colorati.
     #[test]
     fn i_testi_si_leggono_nelle_due_tavolozze() {
-        fn luminanza(c: Color32) -> f64 {
-            let canale = |v: u8| {
-                let v = f64::from(v) / 255.0;
-                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * canale(c.r()) + 0.7152 * canale(c.g()) + 0.0722 * canale(c.b())
-        }
-        fn contrasto(a: Color32, b: Color32) -> f64 {
-            let (x, y) = (luminanza(a), luminanza(b));
-            (x.max(y) + 0.05) / (x.min(y) + 0.05)
-        }
+        use crate::prova::contrasto;
         for (nome, t) in [("chiara", CHIARA), ("scura", SCURA)] {
             let testi = [
                 ("inchiostro su carta", t.inchiostro, t.carta, 4.5),

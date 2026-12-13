@@ -4,12 +4,14 @@
 
 The office in your pocket: documents, PDFs, slides and spreadsheets on the phone, offline. · L'ufficio in tasca: documenti, PDF, slide e fogli di calcolo sul telefono, senza rete.
 
-Version 0.10.2 beta · Android 11 or later · not on Google Play: test builds are shared by hand.
+Version 0.11.0 beta · Android 11 or later · not on Google Play: test builds are shared by hand.
 
 <p align="center">
   <a href="https://github.com/Daveide90/doc-tascabile/releases/latest/download/DocTascabile.apk"><img src="docs/pulsante-download.svg" width="340" alt="Download APK · Scarica l'APK"></a>
+  <a href="https://paypal.me/DavideParisse"><img src="docs/pulsante-dona.svg" width="340" alt="Donate · Dona"></a>
 </p>
 <p align="center"><sub><a href="https://github.com/Daveide90/doc-tascabile/releases">All versions, notes and SHA-256 · Tutte le versioni, note e SHA-256</a></sub></p>
+<p align="center"><sub>Donations help cover the costs; they don't buy features or support. · Le donazioni aiutano a coprire i costi; non comprano funzioni né assistenza.</sub></p>
 
 <table>
 <tr><td align="center" width="25%"><img src="docs/schermate/01_cartelle.png" width="190" alt="Browsing the phone's folders / Le cartelle del telefono"></td><td align="center" width="25%"><img src="docs/schermate/02_editor.png" width="190" alt="Writing a .docx document / Scrittura di un documento .docx"></td><td align="center" width="25%"><img src="docs/schermate/03_formato.png" width="190" alt="Styles, text and paragraphs / Stili, testo e paragrafi"></td><td align="center" width="25%"><img src="docs/schermate/04_ortografia.png" width="190" alt="Italian spell check / Controllo ortografico italiano"></td></tr>
@@ -40,12 +42,16 @@ Doc Tascabile opens, writes and signs documents on an Android phone, with contro
 | **Slides** | Read .pptx, .ppsx, .potx with thumbnails and notes. Present full screen: tap or volume keys to move, pen, black screen, slide grid. With HDMI or Miracast the slides go to the projector and the notes stay on the phone. PDF of the slides, with notes too. |
 | **Spreadsheets** | Read .xlsx, .xlsm, .xls, .xlsb, .ods, .csv, .tsv: grid, sheets, frozen rows and columns, zoom. Values are those saved in the file, without recalculation. Read only. |
 | **Timestamp** | Optional proof that a saved file existed at a given moment, made with OpenTimestamps and saved next to the file as `.ots`. |
+| **Files and archives** | A «Files» section with the phone's folders: open, rename, move, copy, duplicate, compress, share and delete, also several files at once. Nothing ever replaces a file that is already there, and the app's own trash keeps deleted files for 30 days. Look inside .zip, .tar, .tar.gz and .gz archives and extract them; create .zip files. |
+| **Hide personal data** | Before a text goes to an AI assistant: names, codes, contacts, address and date of birth become placeholders such as [NOME_1], after you have checked them one by one. The removed data stay on the phone for 7 days and can be put back into the assistant's answer. |
 | **Languages and theme** | Italian, English and Spanish: the app follows the phone's language (English for any other) or the one chosen in Settings; dates and new-document templates follow it too. Light or dark theme, or the same as the phone; document pages always stay white. |
 | **Safety nets** | App lock with fingerprint or PIN, fingerprint before placing the saved signature, private mode that blacks out screenshots and screen sharing, recovery of unsaved work after a crash. |
 
 ### Limits
 
-Open your own documents or documents from people you know: the app is not built for unknown files from the Internet. Slides are read and presented but not edited; spreadsheets are read only. Text recognition is tuned for Italian and spell check knows only Italian. Scans saved as fax, JBIG2 or JPEG 2000 cannot be corrected.
+Open your own documents or documents from people you know: the app is not built for unknown files from the Internet. Slides are read and presented but not edited; spreadsheets are read only. Text recognition is tuned for Italian and spell check knows only Italian. Scans saved as fax, JBIG2 or JPEG 2000 cannot be corrected. 7z, rar, xz, bz2 and zst archives and AES-encrypted zips are not opened yet.
+
+«Hide personal data» is not anonymisation: it replaces the data that identify a person directly, names are found only next to an Italian clue word such as «paziente» or «sig.», and the rest of the text can still identify the person. Check the text before sending it; for patient data the rules of your organisation apply.
 
 A signature drawn with the finger is a simple electronic signature, not a qualified one. The OpenTimestamps timestamp is a public proof, not a qualified electronic time stamp under the eIDAS regulation, and it is not a signature. Recognised text can contain errors and must be read again.
 
@@ -59,6 +65,17 @@ Documents stay on the phone. There is no account, no advertising, no usage stati
 | Internet | Only for the timestamp, after asking. |
 | Biometrics | For the app lock and the signature. |
 | Hide overlay windows | Stops other apps from drawing over Doc Tascabile. |
+
+**Data safety**, with the same items as the label on Google Play. Full text: [privacy policy](PRIVACY.md).
+
+| Item | Doc Tascabile |
+|---|---|
+| Data collected by the author | None: no account, no server of the author, no statistics, no crash reports |
+| Data shared with third parties | None by the app. Only on your request: the timestamp sends a fingerprint of the file (never the document) to public servers; sharing and printing go to the app you choose |
+| Data encrypted in transit | Yes: HTTPS only, towards a fixed list of servers |
+| Data deletion | Everything is on the phone: uninstalling deletes the app's private data. The trash is a hidden folder among your documents: at each start the app removes what is older than 30 days, and uninstalling does not delete it (empty it first). The maps of hidden data are deleted after 7 days, at the next start |
+| Advertising, tracking, third-party analytics | None |
+| Code downloaded after installation | None |
 
 ### How I approached security
 
@@ -100,7 +117,7 @@ Doc Tascabile's own code is released under the [PolyForm Noncommercial License 1
 | Italian Hunspell dictionary (LibreItalia), unmodified | GPL 3.0 |
 | Material Symbols icons | Apache 2.0 |
 | Fonts: Fraunces and Atkinson Hyperlegible Next for the interface; Carlito, Caladea, Inter, Liberation Sans and Serif for slides and spreadsheets | SIL Open Font License |
-| The other Rust libraries (479 crates) and the Android libraries (AndroidX, GameActivity, Kotlin) | MIT, Apache 2.0, BSD, ISC, Unicode, Zlib and others |
+| The other Rust libraries (481 crates) and the Android libraries (AndroidX, GameActivity, Kotlin) | MIT, Apache 2.0, BSD, ISC, Unicode, Zlib and others |
 
 The full list, with authors, licence texts and NOTICE files, is in the app (Impostazioni › Caratteri, icone e librerie) and in [app/licenze/](app/licenze/); `app/licenze/genera.py` rebuilds the Rust list from `Cargo.lock`.
 
@@ -126,12 +143,16 @@ Doc Tascabile apre, scrive e firma i documenti su un telefono Android, con i com
 | **Slide** | Leggere .pptx, .ppsx, .potx con miniature e note. Presentare a tutto schermo: tocco o tasti del volume per andare avanti, penna, schermo nero, griglia delle slide. Con HDMI o Miracast le slide vanno sul proiettore e le note restano sul telefono. PDF delle slide, anche con le note. |
 | **Fogli di calcolo** | Leggere .xlsx, .xlsm, .xls, .xlsb, .ods, .csv, .tsv: griglia, fogli, righe e colonne bloccate, zoom. I valori sono quelli salvati nel file, senza ricalcolo. Sola lettura. |
 | **Timestamp** | Prova facoltativa che un file salvato esisteva in un certo momento, fatta con OpenTimestamps e salvata accanto al file come `.ots`. |
+| **File e archivi** | Una sezione «File» con le cartelle del telefono: aprire, rinominare, spostare, copiare, duplicare, comprimere, condividere ed eliminare, anche più file insieme. Niente sostituisce mai un file che c'è già, e il cestino dell'app tiene i file eliminati per 30 giorni. Guardare dentro gli archivi .zip, .tar, .tar.gz e .gz ed estrarli; creare file .zip. |
+| **Nascondi i dati personali** | Prima di mandare un testo a un assistente di IA: nomi, codici, contatti, indirizzo e data di nascita diventano segnaposto come [NOME_1], dopo averli controllati uno per uno. I dati tolti restano sul telefono per 7 giorni e si possono rimettere nella risposta dell'assistente. |
 | **Lingue e tema** | Italiano, inglese e spagnolo: l'app segue la lingua del telefono (l'inglese per tutte le altre) o quella scelta nelle Impostazioni; anche le date e i modelli dei documenti nuovi. Tema chiaro, scuro o come il telefono; le pagine dei documenti restano sempre bianche. |
 | **Reti di sicurezza** | Blocco dell'app con impronta o PIN, impronta prima di mettere la firma salvata, modalità riservata che oscura screenshot e condivisione dello schermo, recupero del lavoro non salvato dopo una chiusura improvvisa. |
 
 ### Limiti
 
-Aprire documenti propri o di persone che si conoscono: l'app non è fatta per file sconosciuti presi da Internet. Le slide si leggono e si presentano ma non si modificano; i fogli di calcolo sono in sola lettura. Il riconoscimento del testo è pensato per l'italiano e il controllo ortografico conosce solo l'italiano. Le scansioni salvate come fax, JBIG2 o JPEG 2000 non si correggono.
+Aprire documenti propri o di persone che si conoscono: l'app non è fatta per file sconosciuti presi da Internet. Le slide si leggono e si presentano ma non si modificano; i fogli di calcolo sono in sola lettura. Il riconoscimento del testo è pensato per l'italiano e il controllo ortografico conosce solo l'italiano. Le scansioni salvate come fax, JBIG2 o JPEG 2000 non si correggono. Gli archivi 7z, rar, xz, bz2 e zst e gli zip cifrati con AES non si aprono ancora.
+
+«Nascondi i dati personali» non è un'anonimizzazione: sostituisce i dati che identificano direttamente una persona, i nomi si trovano solo accanto a un indizio come «paziente» o «sig.», e il resto del testo può ancora far riconoscere la persona. Il testo va controllato prima di mandarlo; per i dati dei pazienti valgono le regole della propria struttura.
 
 La firma fatta col dito è una firma elettronica semplice, non qualificata. Il timestamp di OpenTimestamps è una prova pubblica, non una validazione temporale elettronica qualificata secondo il regolamento eIDAS, e non è una firma. Il testo riconosciuto può avere errori e va riletto.
 
@@ -145,6 +166,17 @@ I documenti restano sul telefono. Niente account, pubblicità o statistiche d'us
 | Internet | Solo per il timestamp, dopo averlo chiesto. |
 | Biometria | Per il blocco dell'app e per la firma. |
 | Nascondere le finestre sovrapposte | Impedisce ad altre app di disegnare sopra Doc Tascabile. |
+
+**Sicurezza dei dati**, con le stesse voci della scheda di Google Play. Testo completo: [informativa sulla privacy](PRIVACY.md).
+
+| Voce | Doc Tascabile |
+|---|---|
+| Dati raccolti dall'autore | Nessuno: niente account, server dell'autore, statistiche, rapporti sugli arresti |
+| Dati condivisi con terzi | Nessuno da parte dell'app. Solo se lo chiedi tu: il timestamp manda un'impronta del file (mai il documento) a server pubblici; condivisione e stampa vanno all'app che scegli |
+| Dati cifrati durante l'invio | Sì: solo HTTPS, verso un elenco fisso di server |
+| Cancellazione dei dati | Tutto è sul telefono: disinstallare cancella i dati privati dell'app. Il cestino è una cartella nascosta fra i tuoi documenti: a ogni avvio l'app toglie quello che ha più di 30 giorni, e la disinstallazione non lo cancella (svuotalo prima). Le mappe dei dati nascosti si cancellano dopo 7 giorni, al primo avvio |
+| Pubblicità, tracciamento, statistiche di terzi | Nessuno |
+| Codice scaricato dopo l'installazione | Nessuno |
 
 ### Come ho affrontato la sicurezza
 
@@ -186,7 +218,7 @@ Il codice di Doc Tascabile è distribuito con la [PolyForm Noncommercial License
 | Dizionario italiano Hunspell (LibreItalia), non modificato | GPL 3.0 |
 | Icone Material Symbols | Apache 2.0 |
 | Caratteri: Fraunces e Atkinson Hyperlegible Next per l'interfaccia; Carlito, Caladea, Inter, Liberation Sans e Serif per slide e fogli di calcolo | SIL Open Font License |
-| Le altre librerie Rust (479 crate) e le librerie Android (AndroidX, GameActivity, Kotlin) | MIT, Apache 2.0, BSD, ISC, Unicode, Zlib e altre |
+| Le altre librerie Rust (481 crate) e le librerie Android (AndroidX, GameActivity, Kotlin) | MIT, Apache 2.0, BSD, ISC, Unicode, Zlib e altre |
 
 L'elenco completo, con autori, testi delle licenze e file NOTICE, è nell'app (Impostazioni › Caratteri, icone e librerie) e in [app/licenze/](app/licenze/); `app/licenze/genera.py` rifà l'elenco Rust da `Cargo.lock`.
 

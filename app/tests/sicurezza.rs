@@ -43,6 +43,203 @@ fn i_dati_dell_app_non_escono_con_backup_o_trasferimento() {
     }
 }
 
+/// Audit del 27/11, E5: la copia negli appunti si svuota dopo due minuti anche se l'app è in
+/// sottofondo o il telefono dorme. Prima c'era solo un timer dentro l'app (Handler.postDelayed),
+/// che col telefono fermo non conta e con l'app chiusa non c'è più: il testo di un documento
+/// restava negli appunti. Ora c'è anche una sveglia di sistema sull'orologio che conta il sonno
+/// (senza permessi e senza svegliare il telefono: suona appena si riaccende), che arriva a un
+/// ricevitore non esportato; e al ritorno nell'app si ricontrolla.
+#[test]
+fn audit_e5_gli_appunti_si_svuotano_anche_con_l_app_in_sottofondo() {
+    let java = android("app/src/main/java/it/tascabile/app/MainActivity.java");
+    let metodo = |nome: &str| -> String {
+        let i = java.find(nome).unwrap_or_else(|| panic!("manca {nome}"));
+        java[i..i + java[i..].find("\n    }\n").unwrap()].to_string()
+    };
+    let copia = metodo("public void tascabileCopy(String testo)");
+    assert!(copia.contains("programmaLaSvegliaDegliAppunti()"), "la copia non mette la sveglia:\n{copia}");
+    let sveglia = metodo("private void programmaLaSvegliaDegliAppunti()");
+    assert!(sveglia.contains("AlarmManager.ELAPSED_REALTIME,") && sveglia.contains("SystemClock.elapsedRealtime() + DURATA_APPUNTI"), "{sveglia}");
+    assert!(
+        !sveglia.contains("_WAKEUP") && !sveglia.contains("setExact"),
+        "niente sveglie che accendono il telefono né esatte (vogliono un permesso):\n{sveglia}"
+    );
+    assert!(sveglia.contains("PendingIntent.FLAG_IMMUTABLE"), "{sveglia}");
+    // Chi svuota per primo ferma l'altro: una seconda svuotata, più tardi, cancellerebbe quello
+    // che la persona ha copiato nel frattempo da un'altra app.
+    let svuota = metodo("private void svuotaGliAppuntiSeSonoNostri()");
+    assert!(svuota.contains("appuntiDaSvuotare = false") && svuota.contains("fermaLaSvegliaDegliAppunti()"), "{svuota}");
+    let ricevitore = metodo("public static class SvuotaAppunti extends BroadcastReceiver");
+    assert!(ricevitore.contains("if (!appuntiDaSvuotare && processoDellaCopia) return;"), "{ricevitore}");
+    assert!(ricevitore.contains("clearPrimaryClip()"), "{ricevitore}");
+    // Al ritorno nell'app, se i due minuti sono passati.
+    let ritorno = metodo("protected void onResume()");
+    assert!(ritorno.contains("super.onResume()") && ritorno.contains("SystemClock.elapsedRealtime() >= scadenzaAppunti"), "{ritorno}");
+    // Il ricevitore è solo nostro.
+    let manifest = android("app/src/main/AndroidManifest.xml");
+    let i = manifest.find("<receiver").expect("manca il ricevitore nel manifest");
+    let voce = &manifest[i..i + manifest[i..].find("/>").unwrap()];
+    assert!(voce.contains(r#"android:name=".MainActivity$SvuotaAppunti""#) && voce.contains(r#"android:exported="false""#), "{voce}");
+    for permesso in ["SCHEDULE_EXACT_ALARM", "USE_EXACT_ALARM", "WAKE_LOCK", "RECEIVE_BOOT_COMPLETED"] {
+        assert!(!manifest.contains(permesso), "la sveglia degli appunti non deve chiedere {permesso}");
+    }
+}
+
+/// Audit di sicurezza del 27/11, rilievo E3, la parte del wrapper: la build di rilascio eseguiva
+/// `gradle-wrapper.jar` senza verificarne l'impronta, nello stesso processo che legge la chiave di
+/// firma. Il jar era rimasto quello ufficiale della 8.14.5 dal 31/10 (allora cambiò solo
+/// gradle-wrapper.properties) ed è stato allineato alla 8.14.6 l'11/12. Ora build.sh, prima del
+/// primo ./gradlew, confronta con sha256sum il jar con l'impronta scritta nello script, che deve
+/// essere quella vera del jar. La parte delle librerie Maven (gradle/verification-metadata.xml)
+/// manca ancora: per generarla serve un giro di Gradle in rete.
+#[test]
+fn audit_e3_build_sh_verifica_l_impronta_del_wrapper_di_gradle() {
+    // Si guardano le righe di comando, senza i commenti; quelle senza rientro stanno fuori dagli
+    // if e valgono per la prova e per il rilascio.
+    let build = android("build.sh");
+    let righe: Vec<&str> = build.lines().filter(|r| !r.trim_start().starts_with('#')).collect();
+    let primo_gradlew = righe.iter().position(|r| r.trim_start().starts_with("./gradlew")).expect("build.sh non chiama ./gradlew");
+    let attesa = righe.iter().position(|r| r.starts_with("WRAPPER_ATTESO=")).expect("build.sh non scrive l'impronta di gradle-wrapper.jar");
+    let calcolo = righe
+        .iter()
+        .position(|r| r.contains("sha256sum gradle/wrapper/gradle-wrapper.jar"))
+        .expect("build.sh non calcola con sha256sum l'impronta di gradle-wrapper.jar");
+    let confronto = righe
+        .iter()
+        .position(|r| r.starts_with('[') && r.contains("$WRAPPER_ATTESO") && r.contains("exit 1"))
+        .expect("build.sh non si ferma se gradle-wrapper.jar è diverso");
+    assert!(attesa.max(calcolo).max(confronto) < primo_gradlew, "il controllo del wrapper deve venire prima del primo ./gradlew");
+    let impronta = righe[attesa]["WRAPPER_ATTESO=".len()..].trim_end();
+    assert!(impronta.len() == 64 && impronta.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')), "{impronta}");
+    let jar = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../android/gradle/wrapper/gradle-wrapper.jar");
+    let vera = tascabile_files::ImprontaFile::del_file(&jar).unwrap_or_else(|e| panic!("{} non si legge: {e}", jar.display()));
+    assert_eq!(
+        vera.sha256, impronta,
+        "gradle-wrapper.jar non ha l'impronta scritta in build.sh: jar, impronta e distributionSha256Sum si cambiano insieme"
+    );
+}
+
+/// Revisione dell'11/12: il cancello delle uscite ferma la consegna, non quello che succede dopo.
+/// Un foglio di condivisione lasciato aperto restava usabile anche dopo i due minuti del blocco:
+/// l'app si blocca quando ritrova il fuoco, cioè quando il foglio si chiude, e a quel punto il
+/// documento è già uscito. Ora i fogli di condivisione partono con un codice, e se l'app torna
+/// sullo schermo dopo essere stata via più di due minuti il foglio rimasto aperto si chiude.
+/// Da provare sul telefono. La stampa di sistema non si può chiudere da qui.
+#[test]
+fn un_foglio_di_condivisione_lasciato_aperto_si_chiude_dopo_due_minuti_fuori() {
+    let java = android("app/src/main/java/it/tascabile/app/MainActivity.java");
+    let metodo = |nome: &str| -> String {
+        let i = java.find(nome).unwrap_or_else(|| panic!("manca {nome}"));
+        java[i..i + java[i..].find("\n    }\n").unwrap()].to_string()
+    };
+    // Nessun foglio di condivisione parte senza il codice.
+    assert!(!java.contains("startActivity(Intent.createChooser("), "un foglio di condivisione parte senza codice");
+    assert_eq!(java.matches("startActivityForResult(Intent.createChooser(").count(), 3, "file, più file, testo");
+    assert_eq!(java.matches("startActivityForResult(Intent.createChooser(invio, titolo), RICHIESTA_CONDIVISIONE)").count(), 3);
+    let via = metodo("protected void onStop()");
+    assert!(via.contains("super.onStop()") && via.contains("fuoriDa = SystemClock.elapsedRealtime()"), "{via}");
+    let ritorno = metodo("protected void onStart()");
+    assert!(ritorno.contains("super.onStart()"), "{ritorno}");
+    assert!(
+        ritorno.contains("SystemClock.elapsedRealtime() - fuoriDa >= DURATA_FUORI") && ritorno.contains("finishActivity(RICHIESTA_CONDIVISIONE)"),
+        "{ritorno}"
+    );
+    // Gli stessi due minuti del blocco dell'app (blocco.rs).
+    assert!(java.contains("private static final long DURATA_FUORI = 2 * 60 * 1000;"));
+    let blocco = del_progetto("app/src/blocco.rs");
+    assert!(
+        blocco.contains("Duration::from_secs(120)") || blocco.contains("Duration::from_secs(2 * 60)"),
+        "i due minuti del blocco non sono più quelli"
+    );
+}
+
+/// Controllo di Neon del 9/12 sulla 0.10.2, i rilievi bassi rimasti sulla stampa di sistema.
+/// Il file che si legge e si cancella è quello vero, coi collegamenti risolti, lo stesso che ha
+/// passato il controllo, e la sua cartella si toglie solo se sta proprio in `condivisi/` (prima
+/// il controllo era sul percorso vero e la cancellazione su quello arrivato). Anche quando la
+/// stampa non parte si toglie la sottocartella, non solo il file. Chi annulla la stampa ferma il
+/// thread che copia, e a stampa finita il thread non risponde più al sistema. Se la chiamata a
+/// Java non riesce, il file preparato si toglie subito.
+#[test]
+fn neon_la_stampa_tocca_solo_il_file_vero_e_non_lascia_resti() {
+    let java = android("app/src/main/java/it/tascabile/app/MainActivity.java");
+    let fino_a = |nome: &str, chiusa: &str| -> String {
+        let i = java.find(nome).unwrap_or_else(|| panic!("manca {nome}"));
+        java[i..i + java[i..].find(chiusa).unwrap()].to_string()
+    };
+    let metodo = |nome: &str| fino_a(nome, "\n    }\n");
+    let interno = |nome: &str| fino_a(nome, "\n        }\n");
+
+    let stampa = metodo("public void tascabileStampa(String percorso, String nome)");
+    assert!(stampa.contains("File file = dentroCondivisi(condivisi, new File(percorso));"), "da qui in poi solo il file vero:\n{stampa}");
+    assert!(!stampa.contains(".delete()"), "si cancella solo con buttaIlCondiviso:\n{stampa}");
+    assert_eq!(stampa.matches("buttaIlCondiviso(file, condivisi)").count(), 2, "i due rami dove la stampa non parte:\n{stampa}");
+    let dentro = metodo("private static File dentroCondivisi(File condivisi, File file)");
+    assert!(dentro.contains("file.getCanonicalFile()") && dentro.contains("return null"), "{dentro}");
+    let butta = metodo("private static void buttaIlCondiviso(File file, File condivisi)");
+    assert!(butta.contains("condivisi.equals(cartella.getParentFile())"), "la cartella si toglie solo se è figlia di condivisi:\n{butta}");
+
+    let scrive = interno("public void onWrite(");
+    assert!(scrive.contains("annulla.setOnCancelListener("), "chi annulla ferma la copia:\n{scrive}");
+    assert!(scrive.contains("if (finita) return;"), "a stampa finita non si risponde più:\n{scrive}");
+    let fine = interno("public void onFinish()");
+    assert!(fine.contains("finita = true") && fine.contains(".interrupt()"), "{fine}");
+    assert!(fine.contains("buttaIlCondiviso(file, condivisi)") && !fine.contains(".delete()"), "{fine}");
+
+    let piattaforma = del_progetto("crates/platform/src/android.rs");
+    for nome in ["pub fn condividi_file(", "pub fn stampa("] {
+        let i = piattaforma.find(nome).unwrap_or_else(|| panic!("manca {nome}"));
+        let funzione = &piattaforma[i..i + piattaforma[i..].find("\n    }\n").unwrap()];
+        assert!(funzione.contains("self.on_activity_col_condiviso(percorso, "), "{funzione}");
+    }
+    let i = piattaforma.find("fn on_activity_col_condiviso").expect("manca on_activity_col_condiviso");
+    let aiuto = &piattaforma[i..i + piattaforma[i..].find("\n    }\n").unwrap()];
+    assert!(aiuto.contains("if esito.is_err()") && aiuto.contains("crate::togli_il_condiviso("), "{aiuto}");
+}
+
+/// Audit del 27/11, E2: nel log di Android (logcat) scrivono solo i nostri crate. Il filtro era
+/// una lista di chi tacere: ogni crate dei motori non elencato scriveva i suoi avvisi, coi nomi
+/// delle parti dei documenti e pezzi del loro XML (il lettore dei Word lo fa a ogni parte che
+/// non capisce). Ora di base il log tace, e parla solo chi è nominato.
+#[test]
+fn audit_e2_nel_log_di_android_scrivono_solo_i_nostri_crate() {
+    let sorgente = del_progetto("app/src/android_main.rs");
+    let da = sorgente.find(".parse(\"").expect("il filtro dei log non c'è più dov'era") + ".parse(\"".len();
+    let filtro = &sorgente[da..da + sorgente[da..].find('"').unwrap()];
+    let regole: Vec<&str> = filtro.split(',').collect();
+    assert_eq!(regole[0], "off", "di base il log deve tacere: «{filtro}»");
+    assert!(regole.len() > 1, "qualcuno dei nostri deve poter scrivere: «{filtro}»");
+    for regola in &regole[1..] {
+        let (chi, livello) = regola.split_once('=').unwrap_or_else(|| panic!("regola senza livello: «{regola}»"));
+        assert!(chi == "tascabile" || chi.starts_with("tascabile_"), "nel log scrive un crate non nostro: «{regola}»");
+        assert!(matches!(livello, "info" | "warn" | "error"), "«{regola}»");
+    }
+}
+
+/// Audit del 27/11, A3: in modalità riservata anche la finestra dello schermo esterno (la
+/// Presentation delle Slide) ha FLAG_SECURE, quando nasce e quando la modalità cambia. Prima
+/// l'aveva solo la finestra del telefono, e lo schermo esterno si poteva registrare.
+#[test]
+fn audit_a3_lo_schermo_esterno_e_riservato_come_il_telefono() {
+    let java = android("app/src/main/java/it/tascabile/app/MainActivity.java");
+    let metodo = |nome: &str| -> String {
+        let i = java.find(nome).unwrap_or_else(|| panic!("manca {nome}"));
+        java[i..i + java[i..].find("\n    }\n").unwrap()].to_string()
+    };
+    let riservata = metodo("public void tascabileRiservata(boolean accesa)");
+    assert!(riservata.contains("riservata = accesa"), "la scelta si ricorda, per le finestre che nascono dopo:\n{riservata}");
+    assert!(riservata.contains("riservaLaFinestra(proiettore.getWindow()"), "anche il proiettore già aperto:\n{riservata}");
+    let schermo = metodo("private void controllaSchermoEsterno()");
+    let (nasce, si_mostra) = (schermo.find("new Presentation(").unwrap(), schermo.find("p.show()").unwrap());
+    let riservato = schermo.find("riservaLaFinestra(p.getWindow()").expect("la Presentation nuova non è riservata");
+    assert!(nasce < riservato && riservato < si_mostra, "FLAG_SECURE prima che la finestra si mostri");
+    let aiuto = metodo("private void riservaLaFinestra(Window finestra, boolean accesa)");
+    assert!(
+        aiuto.contains("addFlags(WindowManager.LayoutParams.FLAG_SECURE)") && aiuto.contains("clearFlags(WindowManager.LayoutParams.FLAG_SECURE)"),
+        "{aiuto}"
+    );
+}
+
 /// Revisione del 31/10, punto 7: il ponte di rete in Java ammette solo i server del timestamp, gli
 /// stessi del Rust; la configurazione della rete vieta il traffico in chiaro e, da Android 16 (le
 /// risorse -v36), vuole la Certificate Transparency.
@@ -240,4 +437,172 @@ fn l_apri_con_si_offre_anche_per_rtf_modelli_e_file_senza_tipo() {
     assert!(!manifest.contains(r#"android:mimeType="*/*""#));
     let principale = &manifest[..manifest.find(".ApriConActivity").unwrap()];
     assert!(!principale.contains("octet-stream"), "il filtro va sull'attività di passaggio, non su MainActivity");
+}
+
+/// Il corpo di un metodo Java che comincia con `inizio`, fino alla graffa che lo chiude (quattro
+/// spazi di rientro, come in MainActivity).
+fn metodo_java(java: &str, inizio: &str) -> String {
+    let i = java.find(inizio).unwrap_or_else(|| panic!("manca {inizio}"));
+    java[i..i + java[i..].find("\n    }\n").unwrap()].to_string()
+}
+
+/// Il corpo di una funzione Rust di `crates/platform/src/android.rs` che comincia con `inizio`.
+fn funzione_rust(sorgente: &str, inizio: &str) -> String {
+    let i = sorgente.find(inizio).unwrap_or_else(|| panic!("manca {inizio}"));
+    sorgente[i..i + sorgente[i..].find("\n    }\n").unwrap()].to_string()
+}
+
+/// Piano del gestore dei file, compito 11. `tascabileSegnala` passa i file di un lavoro all'indice
+/// di Android (`MediaScannerConnection.scanFile`) su un thread suo, come `segnalaIFileNuovi`, e
+/// alla diagnosi dice solo che cosa non è andato, mai quali file. `tascabileCondividiTanti`
+/// manda più file insieme (`ACTION_SEND_MULTIPLE`): ognuno deve stare in `cache/condivisi/`
+/// (coi collegamenti risolti), al più quanti ne prepara il Rust, e il permesso di lettura arriva
+/// anche dal ClipData con tutti gli URI, come per un file solo.
+#[test]
+fn il_java_ha_tascabile_segnala_e_tascabile_condividi_tanti() {
+    let java = android("app/src/main/java/it/tascabile/app/MainActivity.java");
+    let segnala = metodo_java(&java, "public void tascabileSegnala(String[] percorsi)");
+    for pezzo in ["MediaScannerConnection.scanFile(", "new Thread(", "\"tascabile-segnala\"", ".start()"] {
+        assert!(segnala.contains(pezzo), "manca «{pezzo}»:\n{segnala}");
+    }
+    let tanti = metodo_java(&java, "public void tascabileCondividiTanti(String[] percorsi, String titolo)");
+    for pezzo in [
+        "percorsi.length > MASSIMO_CONDIVISI",
+        "dentroCondivisi(condivisi, new File(",
+        "FileProvider.getUriForFile(this, AUTORITA_CONDIVISIONE, ",
+        "new Intent(Intent.ACTION_SEND_MULTIPLE)",
+        "putParcelableArrayListExtra(Intent.EXTRA_STREAM, ",
+        "ClipData.newRawUri(null, ",
+        ".addItem(new ClipData.Item(",
+        "setClipData(",
+        "addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)",
+        "Intent.createChooser(invio, titolo)",
+    ] {
+        assert!(tanti.contains(pezzo), "manca «{pezzo}»:\n{tanti}");
+    }
+    // Nella diagnosi mai i percorsi né i nomi dei file: oltre ai testi fissi, al più il tipo
+    // dell'eccezione e quanti file.
+    for corpo in [&segnala, &tanti] {
+        for riga in corpo.lines().filter(|r| r.contains("nativeDiagnosi(")) {
+            let dentro = riga.split_once("nativeDiagnosi(").unwrap().1.trim_end();
+            let dentro = dentro.strip_suffix(");").unwrap_or_else(|| panic!("nativeDiagnosi su più righe: {riga}"));
+            for pezzo in dentro.split('+').map(str::trim).filter(|p| !p.starts_with('"')) {
+                assert!(matches!(pezzo, "e.getClass().getSimpleName()" | "percorsi.length"), "la diagnosi del Java scrive «{pezzo}»: {riga}");
+            }
+        }
+    }
+    // Lo stesso tetto del Rust.
+    let tetto = |testo: &str, da: &str| -> usize {
+        let i = testo.find(da).unwrap_or_else(|| panic!("manca {da}")) + da.len();
+        testo[i..].split(';').next().unwrap().trim().parse().unwrap()
+    };
+    let piattaforma = del_progetto("crates/platform/src/lib.rs");
+    assert_eq!(
+        tetto(&java, "private static final int MASSIMO_CONDIVISI ="),
+        tetto(&piattaforma, "pub const CONDIVISI_AL_MASSIMO: usize ="),
+        "il tetto dei file condivisi insieme è diverso fra Java e Rust"
+    );
+    // Dal Rust: i due metodi si chiamano col thread principale di Java, e se la chiamata non
+    // riesce i file preparati si tolgono subito.
+    let android_rs = del_progetto("crates/platform/src/android.rs");
+    let rs_segnala = funzione_rust(&android_rs, "pub fn segnala_ad_android(");
+    assert!(rs_segnala.contains("jni_str!(\"tascabileSegnala\")") && rs_segnala.contains("self.on_activity("), "{rs_segnala}");
+    let rs_tanti = funzione_rust(&android_rs, "pub fn condividi_tanti(");
+    assert!(rs_tanti.contains("jni_str!(\"tascabileCondividiTanti\")") && rs_tanti.contains("self.on_activity_coi_condivisi("), "{rs_tanti}");
+    let aiuto = funzione_rust(&android_rs, "fn on_activity_coi_condivisi");
+    assert!(aiuto.contains("if esito.is_err()") && aiuto.contains("crate::togli_il_condiviso("), "{aiuto}");
+}
+
+/// Il tipo JNI di un tipo Java scritto nel sorgente di MainActivity, per quelli che usa.
+fn tipo_jni(java: &str) -> String {
+    match java.trim() {
+        "void" => "V".into(),
+        "boolean" => "Z".into(),
+        "int" => "I".into(),
+        "long" => "J".into(),
+        "float" => "F".into(),
+        "byte[]" => "[B".into(),
+        "String" => "Ljava/lang/String;".into(),
+        "String[]" => "[Ljava/lang/String;".into(),
+        "Uri" => "Landroid/net/Uri;".into(),
+        altro => panic!("tipo Java sconosciuto alla prova: «{altro}»"),
+    }
+}
+
+/// La firma JNI del metodo `nome` di MainActivity, letta dal sorgente Java: il tipo di ritorno è la
+/// parola prima del nome, i parametri quelli fra le parentesi (anche su più righe).
+fn firma_dal_java(java: &str, nome: &str) -> String {
+    let cerca = format!(" {nome}(");
+    let i = java.find(&cerca).unwrap_or_else(|| panic!("MainActivity non ha {nome}"));
+    let ritorno = java[..i].rsplit(char::is_whitespace).next().unwrap();
+    let dentro = &java[i + cerca.len()..];
+    let parametri = &dentro[..dentro.find(')').unwrap()];
+    let mut firma = String::from("(");
+    for p in parametri.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let tipo = p.trim_start_matches("final ").rsplit_once(char::is_whitespace).map_or(p, |(t, _)| t);
+        firma.push_str(&tipo_jni(tipo));
+    }
+    firma.push(')');
+    firma.push_str(&tipo_jni(ritorno));
+    firma
+}
+
+/// I nomi che il codice nativo cerca nel dex devono coincidere dappertutto (piano del gestore dei
+/// file, compito 11). `android/nomi-jni.txt`, che build.sh controlla in ogni APK, ha per
+/// MainActivity: i metodi che Rust chiama (`jni_str!` e `jni_sig!` in
+/// `crates/platform/src/android.rs`), con la stessa firma che hanno nel Java; i metodi nativi,
+/// dichiarati nel Java con quella firma e scritti in `app/src/android_main.rs`. Un metodo nuovo
+/// dimenticato in uno dei quattro posti si vede qui, sul PC, prima che l'app si chiuda sul telefono.
+#[test]
+fn i_nomi_jni_coincidono() {
+    use std::collections::BTreeSet;
+    let elenco = android("nomi-jni.txt");
+    let java = android("app/src/main/java/it/tascabile/app/MainActivity.java");
+    let android_rs = del_progetto("crates/platform/src/android.rs");
+    let android_main = del_progetto("app/src/android_main.rs");
+    let mut chiamati = BTreeSet::new();
+    let mut nativi = BTreeSet::new();
+    for riga in elenco.lines().filter_map(|r| r.strip_prefix("Lit/tascabile/app/MainActivity; ")) {
+        let pezzi: Vec<&str> = riga.split_whitespace().collect();
+        match pezzi.as_slice() {
+            [nome, firma] => assert!(chiamati.insert((nome.to_string(), firma.to_string())), "due volte: {riga}"),
+            [nome, firma, "native"] => assert!(nativi.insert((nome.to_string(), firma.to_string())), "due volte: {riga}"),
+            _ => panic!("riga di nomi-jni.txt fuori formato: {riga}"),
+        }
+    }
+    // I metodi chiamati da Rust: ogni `jni_str!("tascabile…")` con il `jni_sig!` che lo segue.
+    let mut dal_rust = BTreeSet::new();
+    let mut resto = android_rs.as_str();
+    while let Some(i) = resto.find("jni_str!(\"tascabile") {
+        resto = &resto[i + "jni_str!(\"".len()..];
+        let nome = &resto[..resto.find('"').unwrap()];
+        let s = resto.find("jni_sig!(\"").unwrap_or_else(|| panic!("{nome} senza jni_sig!")) + "jni_sig!(\"".len();
+        let firma = &resto[s..s + resto[s..].find('"').unwrap()];
+        dal_rust.insert((nome.to_string(), firma.to_string()));
+    }
+    assert_eq!(dal_rust, chiamati, "i metodi che Rust chiama e quelli di nomi-jni.txt non coincidono");
+    for (nome, firma) in &chiamati {
+        assert_eq!(&firma_dal_java(&java, nome), firma, "{nome}: la firma nel Java è diversa");
+        assert!(java.contains(&format!("public {} {nome}(", java_ritorno(&java, nome))), "{nome} non è pubblico nel Java");
+    }
+    // I metodi nativi: dichiarati nel Java, scritti in Rust.
+    let dal_java: BTreeSet<(String, String)> = java
+        .match_indices("static native ")
+        .map(|(i, _)| {
+            let dopo = &java[i..];
+            let nome = dopo[..dopo.find('(').unwrap()].rsplit(' ').next().unwrap().to_string();
+            let firma = firma_dal_java(&java, &nome);
+            (nome, firma)
+        })
+        .collect();
+    assert_eq!(dal_java, nativi, "i metodi nativi del Java e quelli di nomi-jni.txt non coincidono");
+    for (nome, _) in &nativi {
+        assert!(android_main.contains(&format!("fn Java_it_tascabile_app_MainActivity_{nome}<")), "{nome} non è scritto in android_main.rs");
+    }
+}
+
+/// Il tipo di ritorno del metodo `nome` com'è scritto nel Java.
+fn java_ritorno<'a>(java: &'a str, nome: &str) -> &'a str {
+    let i = java.find(&format!(" {nome}(")).unwrap();
+    java[..i].rsplit(char::is_whitespace).next().unwrap()
 }

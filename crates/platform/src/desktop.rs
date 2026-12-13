@@ -33,6 +33,17 @@ struct Finta {
     indirizzi: Vec<String>,
     /// I PDF mandati alla stampa, col nome del lavoro, per le prove (mai nella diagnosi).
     stampe: Vec<(PathBuf, String)>,
+    /// I file mandati al foglio di condivisione, col loro tipo MIME, per le prove (mai nella
+    /// diagnosi).
+    condivisioni: Vec<(PathBuf, String)>,
+    /// Il titolo del foglio di condivisione di ogni file condiviso da solo, per le prove: deve
+    /// arrivare nella lingua dell'app (piano del gestore dei file, compito 14).
+    titoli_condivisi: Vec<String>,
+    /// I file mandati insieme al foglio di condivisione, una voce per condivisione, per le prove
+    /// (mai nella diagnosi).
+    condivisioni_tante: Vec<Vec<PathBuf>>,
+    /// I file segnalati ad Android dopo un lavoro sui file, per le prove (mai nella diagnosi).
+    segnalati: Vec<PathBuf>,
     /// Le foto chieste, e il canale da cui arriva l'esito che fanno arrivare le prove, come sul
     /// telefono.
     foto_chieste: Vec<FonteFoto>,
@@ -194,12 +205,58 @@ impl Piattaforma {
 
     /// Sul PC non c'è il foglio di condivisione: resta solo la riga della diagnosi, con tipo e
     /// misura del file. Come sul telefono, solo i file di `cartella_cache()/condivisi/`.
-    pub fn condividi_file(&self, percorso: &Path, mime: &str, _titolo: &str) {
+    pub fn condividi_file(&self, percorso: &Path, mime: &str, titolo: &str) {
         if !righe::dentro_condivisi(&self.cartella_cache(), percorso) {
             diagnosi(righe::CONDIVIDI_FUORI);
             return;
         }
         diagnosi(righe::condividi_file(percorso, mime));
+        let mut finta = self.finta.borrow_mut();
+        finta.condivisioni.push((percorso.to_path_buf(), mime.to_owned()));
+        finta.titoli_condivisi.push(titolo.to_owned());
+    }
+
+    /// Per le prove: il titolo del foglio di condivisione di ogni file condiviso da solo.
+    pub fn titoli_condivisi(&self) -> Vec<String> {
+        self.finta.borrow().titoli_condivisi.clone()
+    }
+
+    /// Per le prove: i file mandati al foglio di condivisione, col loro tipo MIME.
+    pub fn condivisioni(&self) -> Vec<(PathBuf, String)> {
+        self.finta.borrow().condivisioni.clone()
+    }
+
+    /// Sul PC non c'è il foglio di condivisione: per più file insieme resta la riga della
+    /// diagnosi, con quanti e quanti byte, e i file si ricordano per le prove. Come sul telefono,
+    /// solo file di `cartella_cache()/condivisi/`: se uno sta fuori non parte niente.
+    pub fn condividi_tanti(&self, percorsi: &[PathBuf], _titolo: &str) {
+        if percorsi.is_empty() || percorsi.iter().any(|p| !righe::dentro_condivisi(&self.cartella_cache(), p)) {
+            diagnosi(righe::CONDIVIDI_FUORI);
+            return;
+        }
+        diagnosi(righe::condividi_tanti(percorsi));
+        self.finta.borrow_mut().condivisioni_tante.push(percorsi.to_vec());
+    }
+
+    /// Per le prove: i file mandati insieme al foglio di condivisione, una voce per volta.
+    pub fn condivisioni_tante(&self) -> Vec<Vec<PathBuf>> {
+        self.finta.borrow().condivisioni_tante.clone()
+    }
+
+    /// I file toccati da un lavoro (nuovi, spostati, eliminati) da dire ad Android, che sul
+    /// telefono li mette nel suo indice o ne toglie la voce: sul PC restano nel registro finto per
+    /// le prove, e nella diagnosi quanti, mai quali. Un elenco vuoto non lascia niente.
+    pub fn segnala_ad_android(&self, percorsi: &[PathBuf]) {
+        if percorsi.is_empty() {
+            return;
+        }
+        diagnosi(righe::segnala(percorsi.len()));
+        self.finta.borrow_mut().segnalati.extend_from_slice(percorsi);
+    }
+
+    /// Per le prove: i file segnalati ad Android, nell'ordine.
+    pub fn segnalati(&self) -> Vec<PathBuf> {
+        self.finta.borrow().segnalati.clone()
     }
 
     /// Sul PC non c'è la stampa di sistema: resta la riga della diagnosi con la misura, e il PDF
@@ -221,10 +278,10 @@ impl Piattaforma {
     /// Un link esterno di un PDF, già confermato: sul telefono va al browser con un Intent di
     /// sistema; sul PC resta la riga della diagnosi, col solo genere dell'indirizzo.
     pub fn apri_indirizzo(&self, indirizzo: &str) {
-        match crate::genere_indirizzo(indirizzo) {
-            Some(genere) => {
-                diagnosi(format!("link esterno: {genere} aperta fuori dall'app"));
-                self.finta.borrow_mut().indirizzi.push(indirizzo.to_owned());
+        match crate::link_esterno(indirizzo) {
+            Some(link) => {
+                diagnosi(format!("link esterno: {} aperta fuori dall'app", link.genere));
+                self.finta.borrow_mut().indirizzi.push(link.indirizzo);
             }
             None => diagnosi("link esterno: indirizzo che non si apre"),
         }
@@ -912,6 +969,53 @@ mod test {
         let d = crate::diagnosi_testo();
         assert!(d.contains("] condividi file: application/pdf, file non leggibile (NotFound)\n"), "{d}");
         assert!(!d.contains("Assente"), "{d}");
+    }
+
+    /// Piano del gestore dei file, compito 11 (regola 4): alla fine di un lavoro i file nuovi,
+    /// spostati ed eliminati si dicono ad Android. Sul PC restano nel registro finto, nell'ordine;
+    /// nella diagnosi solo quanti, mai quali. Un elenco vuoto non lascia niente.
+    #[test]
+    fn segnala_sul_pc_scrive_nel_registro_finto() {
+        crate::ascolta_diagnosi();
+        let (p, d) = con_cartelle_di_prova("segnala");
+        let file = ["Download/Referto Zanzibar.pdf", "Documents/Tascabile/Verbale Kilimangiaro.docx", "Sparito Timbuctù.pdf"]
+            .map(|f| d.join("radice").join(f));
+        p.segnala_ad_android(&file);
+        p.segnala_ad_android(&[]);
+        assert_eq!(p.segnalati(), file.to_vec());
+        let diag = crate::righe_ascoltate();
+        assert_eq!(diag.matches("segnala: ").count(), 1, "{diag}");
+        assert!(diag.contains("segnala: 3 file ad Android\n"), "{diag}");
+        for parola in ["Zanzibar", "Kilimangiaro", "Timbuctù", "Referto", "prove-piattaforma"] {
+            assert!(!diag.contains(parola), "«{parola}» nella diagnosi:\n{diag}");
+        }
+    }
+
+    /// Più file insieme al foglio di condivisione: solo da `condivisi/`, come un file solo; nella
+    /// diagnosi quanti e quanti byte, mai i nomi.
+    #[test]
+    fn condividi_tanti_solo_da_condivisi_e_senza_nomi() {
+        crate::ascolta_diagnosi();
+        let (p, d) = con_cartelle_di_prova("condividi-tanti");
+        let condivisi = p.cartella_cache().join("condivisi/1-0");
+        std::fs::create_dir_all(&condivisi).unwrap();
+        let file = [condivisi.join("Referto Zanzibar.pdf"), condivisi.join("Foto Kilimangiaro.jpg")];
+        std::fs::write(&file[0], vec![1u8; 1000]).unwrap();
+        std::fs::write(&file[1], vec![2u8; 234]).unwrap();
+        p.condividi_tanti(&file, "Condividi Timbuctù");
+        assert_eq!(p.condivisioni_tante(), vec![file.to_vec()]);
+        // Uno fuori da condivisi: non parte niente.
+        let fuori = d.join("radice/Fuori Zanzibar.pdf");
+        std::fs::create_dir_all(fuori.parent().unwrap()).unwrap();
+        std::fs::write(&fuori, b"x").unwrap();
+        p.condividi_tanti(&[file[0].clone(), fuori], "Condividi");
+        assert_eq!(p.condivisioni_tante().len(), 1);
+        let diag = crate::righe_ascoltate();
+        assert!(diag.contains("condividi file: 2 file insieme, 1234 byte\n"), "{diag}");
+        assert!(diag.contains("condividi file: fuori dalla cartella condivisi\n"), "{diag}");
+        for parola in ["Zanzibar", "Kilimangiaro", "Timbuctù", "prove-piattaforma"] {
+            assert!(!diag.contains(parola), "«{parola}» nella diagnosi:\n{diag}");
+        }
     }
 
     #[test]

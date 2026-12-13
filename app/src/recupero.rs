@@ -50,7 +50,7 @@ pub fn accendi(s: &mut Session, cartella_app: &Path, risveglio: &Risveglio) {
 }
 
 /// Aspetta che il lavoro del recupero di `s` finisca, al massimo `tetto`.
-fn aspetta(s: &mut Session, tetto: Duration) -> bool {
+pub(crate) fn aspetta(s: &mut Session, tetto: Duration) -> bool {
     let fine = Instant::now() + tetto;
     loop {
         s.recovery_tick();
@@ -559,7 +559,7 @@ mod test {
 
     #[test]
     fn la_copia_di_un_pdf_si_scrive_si_propone_e_si_toglie() {
-        let d = cartella_di_prova("recupero-pdf");
+        let d = cartella_di_prova("recupero-pdf-copia");
         let c = CopiaPdf::scrivi(&d, "uno", "Referto Zanzibar.pdf", b"%PDF-1.7 di prova").unwrap();
         assert_eq!(CopiaPdf::elenca(&d), std::slice::from_ref(&c));
         assert_eq!((c.id(), std::fs::read(&c.file).unwrap()), ("uno".to_string(), b"%PDF-1.7 di prova".to_vec()));

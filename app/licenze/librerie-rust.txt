@@ -1,6 +1,6 @@
 Le librerie Rust dentro Doc Tascabile
 
-Le 479 crate compilate nell'app per Android, ognuna con la licenza dichiarata e le righe di copyright dei suoi file di licenza. Quando una crate offre più licenze a scelta (MIT OR Apache-2.0), Doc Tascabile la usa con la MIT. Seguono i testi MIT e Apache 2.0, i testi interi delle altre licenze e i file NOTICE. Elenco generato da app/licenze/genera.py.
+Le 481 crate compilate nell'app per Android, ognuna con la licenza dichiarata e le righe di copyright dei suoi file di licenza. Quando una crate offre più licenze a scelta (MIT OR Apache-2.0), Doc Tascabile la usa con la MIT. Seguono i testi MIT e Apache 2.0, i testi interi delle altre licenze e i file NOTICE. Elenco generato da app/licenze/genera.py.
 
 accesskit 0.24.1 · MIT OR Apache-2.0
   Autori: The AccessKit contributors
@@ -272,7 +272,7 @@ dynify-macros 0.1.2 · MIT OR Apache-2.0
   Autori: Loi Chyan
 ecb 0.2.1 · MIT OR Apache-2.0
   Copyright (c) 2026 RustCrypto Developers
-ecdsa 0.17.0 · Apache-2.0 OR MIT
+ecdsa 0.17.1 · Apache-2.0 OR MIT
   Copyright 2018-2022 RustCrypto Developers
   Copyright (c) 2018-2026 RustCrypto Developers
 ecolor 0.36.2 · MIT OR Apache-2.0
@@ -292,7 +292,7 @@ egui-winit 0.36.2 · MIT OR Apache-2.0
   Autori: Emil Ernerfeldt
 either 1.19.0 · MIT OR Apache-2.0
   Copyright (c) 2015
-elliptic-curve 0.14.1 · Apache-2.0 OR MIT
+elliptic-curve 0.14.3 · Apache-2.0 OR MIT
   Copyright (c) 2020-2026 RustCrypto Developers
 emath 0.36.2 · MIT OR Apache-2.0
   Autori: Emil Ernerfeldt
@@ -336,6 +336,8 @@ fearless_simd 0.4.1 · Apache-2.0 OR MIT
   Copyright (c) 2018 Raph Levien
 ff 0.14.0 · MIT/Apache-2.0
   Copyright (c) 2017 Sean Bowe
+filetime 0.2.29 · MIT/Apache-2.0
+  Copyright (c) 2014 Alex Crichton
 fixedbitset 0.5.7 · MIT OR Apache-2.0
   Copyright (c) 2015-2017
 flatbuffers 24.12.23 · Apache-2.0
@@ -646,7 +648,7 @@ p256 0.14.0 · Apache-2.0 OR MIT
   Copyright (c) 2020-2026 RustCrypto Developers
 p384 0.14.0 · Apache-2.0 OR MIT
   Copyright (c) 2020-2021 RustCrypto Developers
-p521 0.14.0 · Apache-2.0 OR MIT
+p521 0.14.1 · Apache-2.0 OR MIT
   Copyright (c) 2020-2026 RustCrypto Developers
 parking 2.2.1 · Apache-2.0 OR MIT
   Copyright 2014-2020 The Rust Project Developers
@@ -1057,6 +1059,8 @@ tag_ptr 0.1.0 · Unlicense OR MIT
   Autori: boa-dev
 tap 1.0.1 · MIT
   Copyright (c) 2017 Elliot Linder
+tar 0.4.46 · MIT OR Apache-2.0
+  Copyright (c) The tar-rs Project Contributors
 thin-vec 0.2.21 · MIT OR Apache-2.0
   Autori: Aria Beingessner
 thiserror 1.0.69 · MIT OR Apache-2.0

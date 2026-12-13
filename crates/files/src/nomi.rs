@@ -13,7 +13,7 @@ pub const MASSIMO_CARATTERI_NOME: usize = 40;
 pub const NOME_DI_RIPIEGO: &str = "Documento";
 
 /// Il nome di file più lungo che ext4 e f2fs accettano, in byte.
-const MASSIMO_BYTE_NOME: usize = 255;
+pub(crate) const MASSIMO_BYTE_NOME: usize = 255;
 
 /// La barra separa le cartelle; gli altri non li accettano Windows e le schede di memoria FAT.
 const VIETATI: [char; 9] = ['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
@@ -48,7 +48,10 @@ pub enum ErroreRinomina {
 /// Il percorso nuovo.
 pub fn rinomina(percorso: &Path, nome: &str) -> Result<PathBuf, ErroreRinomina> {
     let cartella = percorso.parent().ok_or(ErroreRinomina::Disco(io::ErrorKind::NotFound))?;
-    let estensione = percorso.extension().and_then(|e| e.to_str()).unwrap_or("");
+    // Una cartella non ha un'estensione da tenere: «Turni.2026» si rinomina tutta (compito 14 del
+    // piano del gestore dei file).
+    let e_una_cartella = fs::symlink_metadata(percorso).is_ok_and(|m| m.is_dir());
+    let estensione = if e_una_cartella { "" } else { percorso.extension().and_then(|e| e.to_str()).unwrap_or("") };
     let pulito = ripulita(nome);
     let mut base = pulito.trim_start_matches(['.', ' ']).trim_end_matches(['.', ' ']);
     if !estensione.is_empty()
@@ -77,8 +80,18 @@ pub fn rinomina(percorso: &Path, nome: &str) -> Result<PathBuf, ErroreRinomina> 
 /// vuoto in esclusiva (se c'è già, `AlreadyExists`), poi lo spostamento va sopra quel file vuoto,
 /// che è nostro. Se lo spostamento non riesce il file vuoto si toglie. Lo stesso file con le
 /// maiuscole cambiate, dove la memoria non le distingue, si può: `a` c'è già, ma è `da`.
-/// Serve al rinomina e al timestamp che segue il file rinominato.
+/// Serve al rinomina e al timestamp che segue il file rinominato. Una cartella si prenota con
+/// una cartella vuota, sopra cui lo spostamento va (una cartella non va sopra un file).
 pub fn sposta_senza_sostituire(da: &Path, a: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(da).is_ok_and(|m| m.is_dir()) {
+        return match fs::create_dir(a) {
+            Ok(()) => fs::rename(da, a).inspect_err(|_| {
+                let _ = fs::remove_dir(a);
+            }),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && stesso_file(da, a) => fs::rename(da, a),
+            Err(e) => Err(e),
+        };
+    }
     match fs::OpenOptions::new().write(true).create_new(true).open(a) {
         Ok(_) => fs::rename(da, a).inspect_err(|_| {
             let _ = fs::remove_file(a);
@@ -177,7 +190,7 @@ pub fn nome_pulito(testo: &str) -> String {
 
 /// `testo` senza caratteri vietati, di controllo o invisibili, con gli spazi compressi e senza
 /// punti né spazi ai bordi (un punto davanti farebbe un file nascosto). Può restare vuoto.
-fn ripulita(testo: &str) -> String {
+pub(crate) fn ripulita(testo: &str) -> String {
     let mut nome = String::with_capacity(testo.len());
     let mut spazio = false;
     for c in testo.chars() {
@@ -205,10 +218,19 @@ fn ripulita(testo: &str) -> String {
 
 /// Caratteri che non si vedono: il segnaposto di un oggetto dentro al testo (`OBJ` del motore),
 /// il trattino facoltativo, gli spazi larghi zero, i segni di direzione del testo e il BOM.
-fn invisibile(c: char) -> bool {
+pub(crate) fn invisibile(c: char) -> bool {
     matches!(
         c,
-        '\u{00AD}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{FFFC}'
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{FFFC}'
     )
 }
 
@@ -231,7 +253,7 @@ fn accorcia(nome: &str, massimo: usize) -> &str {
 
 /// `base` in non più di `byte` byte, senza spezzare un carattere, nemmeno composto
 /// (`fine_di_grafema`), e senza punti né spazi in fondo.
-fn accorcia_a_byte(base: &str, byte: usize) -> &str {
+pub(crate) fn accorcia_a_byte(base: &str, byte: usize) -> &str {
     let mut fine = byte.min(base.len());
     while !base.is_char_boundary(fine) {
         fine -= 1;
@@ -524,6 +546,32 @@ mod test {
         let libero = d.join("Libero.ots");
         assert_eq!(sposta_senza_sostituire(&d.join("Mai.ots"), &libero).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert!(!libero.exists());
+    }
+
+    /// Piano del gestore dei file, compito 14: anche una cartella si rinomina dal suo menu. Il
+    /// nome intero, senza un'estensione da tenere («Turni.2026» diventa «Ferie», non «Ferie.2026»),
+    /// col contenuto che viaggia con lei; una cartella o un file col nome nuovo non si toccano.
+    #[test]
+    fn una_cartella_si_rinomina_e_non_sostituisce_niente() {
+        let d = cartella_di_prova("rinomina-cartella");
+        let turni = d.join("Turni.2026");
+        fs::create_dir_all(turni.join("Sotto")).unwrap();
+        fs::write(turni.join("Sotto/Orario.docx"), b"orario").unwrap();
+        let nuova = rinomina(&turni, "Ferie").unwrap();
+        assert_eq!(nuova, d.join("Ferie"));
+        assert!(!turni.exists());
+        assert_eq!(fs::read(nuova.join("Sotto/Orario.docx")).unwrap(), b"orario");
+        // Il nome preso da un'altra cartella, piena o vuota, o da un file: non si tocca niente.
+        fs::create_dir_all(d.join("Piena")).unwrap();
+        fs::write(d.join("Piena/Mio.pdf"), b"mio").unwrap();
+        fs::create_dir(d.join("Vuota")).unwrap();
+        fs::write(d.join("Un file"), b"file").unwrap();
+        for preso in ["Piena", "Vuota", "Un file"] {
+            assert_eq!(rinomina(&nuova, preso), Err(ErroreRinomina::Esiste), "{preso}");
+        }
+        assert_eq!(fs::read(d.join("Piena/Mio.pdf")).unwrap(), b"mio");
+        assert_eq!(fs::read(d.join("Un file")).unwrap(), b"file");
+        assert!(nuova.join("Sotto/Orario.docx").exists());
     }
 
     #[test]

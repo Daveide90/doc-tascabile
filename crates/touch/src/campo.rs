@@ -63,6 +63,15 @@ impl std::fmt::Debug for CampoTesto {
     }
 }
 
+/// Un campo segreto che se ne va azzera i byte del suo testo (revisione del 12/12, B3).
+impl Drop for CampoTesto {
+    fn drop(&mut self) {
+        if self.segreto {
+            azzera(&mut self.testo);
+        }
+    }
+}
+
 /// Il punto che prende il posto di ogni lettera di una password.
 pub const PUNTO_SEGRETO: char = '\u{2022}';
 
@@ -89,17 +98,25 @@ impl CampoTesto {
     /// Un campo per un numero: tiene solo le cifre da 0 a 9 e rimanda alla tastiera il testo
     /// senza il resto.
     pub fn solo_cifre() -> Self {
-        Self { cifre: true, ..Self::default() }
+        Self::fatto(true, false, false)
     }
 
-    /// Un campo per una password: vedi [`CampoTesto::mostra_segreto`].
+    /// Un campo per una password: vedi [`CampoTesto::mostra_segreto`]. Il testo che lascia
+    /// (svuotato, sostituito da un altro stato della tastiera, o col campo che se ne va) ha i byte
+    /// azzerati (revisione del 12/12, B3).
     pub fn segreto() -> Self {
-        Self { segreto: true, ..Self::default() }
+        Self::fatto(false, true, false)
     }
 
     /// Un campo a più righe: vedi [`CampoTesto::ricevi`].
     pub fn a_piu_righe() -> Self {
-        Self { a_piu_righe: true, ..Self::default() }
+        Self::fatto(false, false, true)
+    }
+
+    /// Un campo vuoto, senza fuoco, di questo genere. Coi campi scritti uno per uno: con `Drop`
+    /// (l'azzeramento dei campi segreti) `..Self::default()` non si può più usare.
+    fn fatto(cifre: bool, segreto: bool, a_piu_righe: bool) -> Self {
+        Self { testo: String::new(), sel: (0, 0), versione: 0, fuoco: false, cifre, segreto, a_piu_righe }
     }
 
     /// Lo stesso campo con dentro `testo` e il cursore in fondo: un valore da cambiare (il campo
@@ -175,6 +192,9 @@ impl CampoTesto {
         let (a, b) = (senza(a), senza(b));
         self.sel = (a.min(b), a.max(b));
         let cambiato = nuovo != self.testo;
+        if self.segreto {
+            azzera(&mut self.testo);
+        }
         self.testo = nuovo;
         let stato = tolti.then(|| {
             self.versione += 1;
@@ -207,9 +227,14 @@ impl CampoTesto {
         Some(self.stato())
     }
 
-    /// Svuota il campo; con il fuoco, lo stato nuovo da dare alla tastiera.
+    /// Svuota il campo (in un campo segreto coi byte azzerati); con il fuoco, lo stato nuovo da dare
+    /// alla tastiera.
     pub fn svuota(&mut self) -> Option<StatoCampo> {
-        self.testo.clear();
+        if self.segreto {
+            azzera(&mut self.testo);
+        } else {
+            self.testo.clear();
+        }
         self.sel = (0, 0);
         if !self.fuoco {
             return None;
@@ -396,9 +421,59 @@ pub struct RispostaRicerca {
     pub svuota: bool,
 }
 
+/// Svuota `testo` dopo averne azzerato i byte, tutti, fino alla capacità (dove possono esserci
+/// lettere di un testo più lungo di prima), in Rust sicuro: la stringa diventa un `Vec`, che si
+/// allunga a zeri fino alla capacità (senza spostarsi) e si riempie di zeri. `black_box` impedisce
+/// al compilatore di togliere la scrittura come inutile. Per i campi segreti (revisione del 12/12,
+/// B3).
+fn azzera(testo: &mut String) {
+    let mut byte = std::mem::take(testo).into_bytes();
+    let tutta = byte.capacity();
+    byte.resize(tutta, 0);
+    byte.fill(0);
+    std::hint::black_box(&byte);
+    #[cfg(test)]
+    AZZERATI.with(|a| a.borrow_mut().push(byte.clone()));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Nelle prove: i byte dei testi passati da `azzera`, dopo l'azzeramento.
+    static AZZERATI: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// Revisione del 12/12, B3: in un campo segreto (la password di un archivio o di un PDF) il
+    /// testo di prima restava in chiaro nella memoria liberata: `svuota` faceva `clear()` e ogni
+    /// stato della tastiera sostituiva la stringa senza toccarla. Ora i byte del testo che il
+    /// campo lascia (svuotato, sostituito, o col campo che se ne va) si azzerano tutti, fino alla
+    /// capacità; un campo normale non lo fa.
+    #[test]
+    fn il_campo_segreto_azzera_i_byte_del_testo_che_lascia() {
+        let azzerati = || AZZERATI.with(|a| std::mem::take(&mut *a.borrow_mut()));
+        azzerati();
+        let mut c = CampoTesto::segreto();
+        c.prendi_fuoco(0);
+        c.ricevi("segre", (5, 5), 1);
+        c.ricevi("segreta", (7, 7), 1);
+        c.svuota();
+        c.ricevi("altra", (5, 5), 2);
+        drop(c);
+        let lasciati: Vec<Vec<u8>> = azzerati().into_iter().filter(|b| !b.is_empty()).collect();
+        assert_eq!(lasciati.len(), 3, "testi lasciati senza azzerarli: {}", 3 - lasciati.len().min(3));
+        for (b, lungo) in lasciati.iter().zip([5, 7, 5]) {
+            assert!(b.len() >= lungo && b.iter().all(|x| *x == 0), "byte non azzerati: {b:?}");
+        }
+        let mut normale = CampoTesto::new();
+        normale.prendi_fuoco(0);
+        normale.ricevi("cerco", (5, 5), 1);
+        normale.svuota();
+        drop(normale);
+        assert!(azzerati().iter().all(|b| b.is_empty()), "un campo normale non ha bisogno dell'azzeramento");
+    }
 
     #[test]
     fn prende_il_fuoco_con_una_versione_piu_nuova() {

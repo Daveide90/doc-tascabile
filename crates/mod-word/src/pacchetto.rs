@@ -14,8 +14,15 @@ const MB: u64 = 1024 * 1024;
 
 /// I tetti di un documento: al più 2.000 voci, 32 MB decompressi per voce e 64 MB in tutto, 2
 /// milioni di elementi XML (un documento di mille pagine ne ha qualche centinaio di migliaia).
-pub const TETTI: Tetti =
-    Tetti { voci: 2_000, voce_testo: 32 * MB, voce_binaria: 32 * MB, totale_testo: 64 * MB, totale: 64 * MB, elementi: 2_000_000 };
+pub const TETTI: Tetti = Tetti {
+    voci: 2_000,
+    voce_testo: 32 * MB,
+    voce_binaria: 32 * MB,
+    totale_testo: 64 * MB,
+    totale: 64 * MB,
+    elementi: 2_000_000,
+    attributi: 4_000_000,
+};
 
 /// Il messaggio sullo schermo per un archivio che non passa.
 pub fn messaggio(e: ErroreZip) -> &'static str {
@@ -26,6 +33,7 @@ pub fn messaggio(e: ErroreZip) -> &'static str {
         ErroreZip::VoceTroppoGrande => "una parte del documento supera i 32 MB una volta decompressa: in questa versione non si apre.",
         ErroreZip::TroppoGrande => "il documento supera i 64 MB una volta decompresso: in questa versione non si apre.",
         ErroreZip::TroppiElementi => "il documento ha più di 2 milioni di elementi: in questa versione non si apre.",
+        ErroreZip::TroppiAttributi => "il documento ha più di 4 milioni di attributi: in questa versione non si apre.",
         ErroreZip::CompressioneIgnota => "il documento usa una compressione che questa versione non conosce.",
         ErroreZip::Incoerente => "l'archivio del documento si legge in due modi diversi: per sicurezza non si apre.",
     }

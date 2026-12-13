@@ -3,23 +3,30 @@
 //! controllo degli archivi zip prima dei motori.
 //! Rust puro, senza JNI e senza motori: si prova tutto su Linux.
 
+pub mod archivi;
 pub mod archivio;
 mod cartelle;
+mod cestino;
+mod lavoro;
 mod metadati;
 mod nomi;
+mod operazioni;
 mod posizioni;
 mod recenti;
 mod ritrova;
+mod spazio;
 pub mod temporanei;
 
-pub use cartelle::{
-    Ordine, Scorciatoia, Voce, cartella_dell_omonimo, cartella_tascabile, elenca, elenca_tutto, lo_stesso_file, nome_contiene, ordina, scorciatoie,
-};
+pub use cartelle::{Ordine, Scorciatoia, Voce, cartella_dell_omonimo, cartella_tascabile, elenca, elenca_tutto, nome_contiene, ordina, scorciatoie};
+pub use cestino::{Buttato, Cestino, GIORNI_NEL_CESTINO, cartella_del_cestino};
+pub use lavoro::{Avanzamento, Conteggi, ErroreCopia, Esito, Motivo, PEZZO, copia_a_pezzi, togli_i_resti};
 pub use metadati::senza_metadati;
 pub use nomi::{ErroreRinomina, MASSIMO_CARATTERI_NOME, NOME_DI_RIPIEGO, nome_libero, nome_pulito, rinomina, sposta_senza_sostituire};
+pub use operazioni::{ContoFile, Regole, conta_i_file, copia, duplica, nuova_cartella, prova_accanto, sposta, tocca_una_protetta};
 pub use posizioni::{MASSIMO_POSIZIONI, Posizione, Posizioni, impronta};
 pub use recenti::{MASSIMO_RECENTI, Recente, Recenti};
 pub use ritrova::{ImprontaFile, cerca_per_impronta};
+pub use spazio::{MARGINE_SPAZIO, ci_sta, spazio_libero};
 
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +38,10 @@ pub enum Tipo {
     Presentazione,
     /// Un foglio di calcolo (in sola lettura, dalla 0.9.0).
     Foglio,
+    /// Un archivio compresso (zip, tar, gz, 7z...; piano del gestore dei file, compito 17): il
+    /// gestore ci guarda dentro e lo estrae. Che archivio è davvero lo dice il contenuto
+    /// (`archivi::formato`). Una versione vecchia dell'app lo legge come `Altro`.
+    Archivio,
     /// Tutto il resto, cartelle comprese. Nei recenti salvati vale anche per un tipo scritto da
     /// una versione più nuova dell'app, così la lista non va persa.
     #[serde(other)]
@@ -73,6 +84,8 @@ pub fn tipo_da_nome(nome: &str) -> Tipo {
         Tipo::Presentazione
     } else if ESTENSIONI_FOGLIO.contains(&e) {
         Tipo::Foglio
+    } else if archivi::ESTENSIONI_ARCHIVIO.contains(&e) {
+        Tipo::Archivio
     } else {
         Tipo::Altro
     }
@@ -107,6 +120,21 @@ mod test {
         }
     }
 
+    /// Piano del gestore dei file, compito 17: gli archivi hanno il loro tipo, dall'estensione,
+    /// senza guardare le maiuscole; i documenti Office, che sono zip anche loro, restano documenti.
+    #[test]
+    fn gli_archivi_dalle_estensioni() {
+        for nome in ["Referti.zip", "copia.TAR", "log.gz", "dati.tar.gz", "dati.tgz", "foto.7z", "a.xz", "a.bz2", "a.zst", "vecchio.rar"] {
+            assert_eq!(tipo_da_nome(nome), Tipo::Archivio, "{nome}");
+        }
+        for nome in ["Verbale.docx", "Turni.xlsx", "Lezione.pptx", "libre.odt"] {
+            assert_ne!(tipo_da_nome(nome), Tipo::Archivio, "{nome}");
+        }
+        // Scritto e riletto; una versione vecchia, che non lo conosce, lo legge come «Altro».
+        assert_eq!(serde_json::to_string(&Tipo::Archivio).unwrap(), "\"Archivio\"");
+        assert_eq!(serde_json::from_str::<Tipo>("\"Archivio\"").unwrap(), Tipo::Archivio);
+    }
+
     #[test]
     fn estensione_senza_maiuscole() {
         assert_eq!(tipo_da_nome("VERBALE.DOCX"), Tipo::Documento);
@@ -120,13 +148,13 @@ mod test {
     #[test]
     fn conta_solo_l_ultima_estensione() {
         assert_eq!(tipo_da_nome("relazione.v2.pdf"), Tipo::Pdf);
-        assert_eq!(tipo_da_nome("Verbale.docx.zip"), Tipo::Altro);
+        assert_eq!(tipo_da_nome("Verbale.docx.zip"), Tipo::Archivio);
         assert_eq!(tipo_da_nome("Verbale.docx.crdownload"), Tipo::Altro);
     }
 
     #[test]
     fn senza_estensione_nota_e_altro() {
-        for nome in ["Verbale", "Lettera.", ".docx", "", "foto.jpg", "archivio.zip", "cartella.docx/Verbale"] {
+        for nome in ["Verbale", "Lettera.", ".docx", "", "foto.jpg", ".zip", "cartella.docx/Verbale"] {
             assert_eq!(tipo_da_nome(nome), Tipo::Altro, "{nome:?}");
         }
     }
@@ -142,5 +170,33 @@ pub(crate) mod prova {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Scrive `byte` in `file`, con le cartelle che servono. Il percorso del file.
+    pub fn scrivi(file: &Path, byte: &[u8]) -> PathBuf {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, byte).unwrap();
+        file.to_path_buf()
+    }
+
+    /// Tutto quello che c'è sotto `cartella`, nascosti compresi: i percorsi da lì, le cartelle con
+    /// la barra in fondo, in ordine. Una cartella che non c'è è vuota.
+    pub fn albero(cartella: &Path) -> Vec<String> {
+        fn giro(radice: &Path, cartella: &Path, voci: &mut Vec<String>) {
+            let Ok(dentro) = std::fs::read_dir(cartella) else { return };
+            for v in dentro.flatten() {
+                let nome = v.path().strip_prefix(radice).unwrap().to_string_lossy().into_owned();
+                if v.file_type().unwrap().is_dir() {
+                    voci.push(format!("{nome}/"));
+                    giro(radice, &v.path(), voci);
+                } else {
+                    voci.push(nome);
+                }
+            }
+        }
+        let mut voci = Vec::new();
+        giro(cartella, cartella, &mut voci);
+        voci.sort();
+        voci
     }
 }

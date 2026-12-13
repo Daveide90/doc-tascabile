@@ -27,6 +27,19 @@ RUST_VERA=$(cd .. && rustc --version | cut -d' ' -f2)
 [ "$RUST_VERA" = "$RUST_ATTESA" ] || { echo "ERRORE: Rust è $RUST_VERA, rust-toolchain.toml vuole $RUST_ATTESA"; exit 1; }
 echo "Rust: $RUST_VERA, come in rust-toolchain.toml."
 
+# 0a. Il wrapper di Gradle (audit di sicurezza del 27/11, rilievo E3). ./gradlew esegue
+# gradle/wrapper/gradle-wrapper.jar prima di ogni altra cosa, e nel rilascio nello stesso processo
+# che poi legge la chiave: deve essere il jar ufficiale di Gradle 8.14.6, con l'impronta che Gradle
+# pubblica (gradle-8.14.6-wrapper.jar.sha256). Lo zip della distribuzione lo controlla il jar
+# (distributionSha256Sum). Le impronte delle librerie Maven (gradle/verification-metadata.xml)
+# mancano ancora: per generarle serve un giro di Gradle in rete.
+# Quando si cambia versione di Gradle vanno cambiati insieme il jar, questa impronta e
+# distributionSha256Sum in gradle/wrapper/gradle-wrapper.properties.
+WRAPPER_ATTESO=ad16bca46cb71bb5887c546860d93992aeee35c1fdaf4a242b0a612375d937e0
+WRAPPER_VERO=$(sha256sum gradle/wrapper/gradle-wrapper.jar 2> /dev/null | cut -d' ' -f1 || true)
+[ "$WRAPPER_VERO" = "$WRAPPER_ATTESO" ] || { echo "ERRORE: gradle/wrapper/gradle-wrapper.jar non è il jar ufficiale di Gradle 8.14.6 (SHA-256 ${WRAPPER_VERO:-illeggibile})"; exit 1; }
+echo "Wrapper di Gradle: jar ufficiale della 8.14.6 (SHA-256 $WRAPPER_VERO)."
+
 # 0b. Per il rilascio, cargo audit sulle librerie del lock: nessun avviso di sicurezza nuovo, né
 # vulnerabilità né «unsound» (codice che può rompere la memoria). Quelli già guardati e non
 # raggiungibili stanno in avvisi-accettati.txt, ognuno col suo perché. Passa solo una risposta

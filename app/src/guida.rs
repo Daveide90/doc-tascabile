@@ -20,8 +20,22 @@ pub(crate) const SVILUPPO_CON_IA: &str = "Doc Tascabile è stato sviluppato con 
      solo: il riconoscimento del testo, fatto da due modelli che girano sul telefono, senza rete. Il testo riconosciuto può \
      avere errori: va riletto.";
 
+/// La parte di «Nascondi i dati personali» (piano del 11/12/2026): che cosa fa, che cosa non fa
+/// (l'avviso della sezione 10 dell'analisi), dove stanno i dati tolti e per quanto.
+pub(crate) const NASCONDERE: &str = "Nel menu di un documento Word o di un PDF, e nel «Nuovo» della Home con un testo incollato. \
+     Sostituisce con segnaposto come [NOME_1] i dati che identificano direttamente una persona: nomi, codice fiscale, tessera \
+     sanitaria, numero di cartella, telefono, email, indirizzo, IBAN, data di nascita. I nomi si trovano quando hanno accanto \
+     un indizio, come «paziente», «sig.» o «dott.»: gli altri si toccano a mano. Esami, diagnosi, farmaci, date dei \
+     ricoveri e reparto restano come sono. Da un documento Word entra il corpo del testo, senza intestazioni, piè di pagina, \
+     note e commenti; da un PDF il testo delle pagine, senza le note e i campi dei moduli. Prima di copiare il testo lo si \
+     controlla: un tocco su un dato lo lascia com'è, un tocco su una parola la nasconde. Questa funzione non anonimizza il \
+     documento: il resto del testo può ancora far riconoscere la persona, e per i dati dei pazienti valgono le regole della \
+     tua struttura. I dati tolti restano solo sul telefono, nella memoria privata dell'app, per 7 giorni: servono a rimetterli \
+     nella risposta dell'IA con «Rimetti i dati»; poi si cancellano da soli, e «Cancella i dati nascosti» nelle Impostazioni \
+     li toglie subito. Il documento di partenza non cambia.";
+
 /// Le parti della guida: il titolo e il testo.
-pub(crate) const PARTI: [(&str, &str); 11] = [
+pub(crate) const PARTI: [(&str, &str); 13] = [
     (
         "Che cosa fa",
         "Doc Tascabile apre, scrive e firma i documenti sul telefono: PDF, Word (.docx, e anche .doc, .odt, .rtf, .txt) e \
@@ -90,6 +104,7 @@ pub(crate) const PARTI: [(&str, &str); 11] = [
          videochiamate. Accendendo il blocco si accende anche la modalità riservata; la si può spegnere a parte. Blocco e impronta per la firma si spengono solo con l'impronta, e funzionano se nel telefono c'è un \
          blocco dello schermo: PIN, sequenza o impronta.",
     ),
+    (crate::pseudonimi::NASCONDI, NASCONDERE),
     (
         "Dove vanno i file",
         "Le copie, i PDF esportati, i file Word fatti dai PDF e le scansioni vanno nella memoria del telefono, nella cartella \
@@ -97,6 +112,10 @@ pub(crate) const PARTI: [(&str, &str); 11] = [
          Tascabile). Nella Home è la cartella «Tascabile». Un documento che salvi sul suo file resta dov'era. Dopo una copia \
          l'app dice dove l'ha messa e ha «Condividi» per mandarla subito. Se l'app si chiude all'improvviso, alla riapertura \
          il lavoro non salvato si può recuperare.",
+    ),
+    (
+        "File e archivi",
+        "La sezione File, in basso accanto a Inizio, mostra le cartelle del telefono. I tre puntini di un file o di una cartella aprono il menu: Apri, Rinomina, Sposta, Copia, Duplica, Comprimi, Condividi, Dettagli, Elimina. Una pressione lunga comincia la selezione di più file, per spostarli, copiarli, eliminarli, condividerli o comprimerli insieme. Niente sostituisce mai un file che c'è già: se il nome è preso, il file nuovo prende un numero, come «Verbale (2).docx». Quello che elimini va nel Cestino dell'app, in fondo alle cartelle, e ci resta 30 giorni: da lì si ripristina o si elimina per sempre. I lavori lunghi mostrano a che punto sono e hanno Annulla: un lavoro annullato o interrotto non lascia file a metà. Un tocco su un archivio (.zip, .tar, .tar.gz, .gz) mostra che cosa c'è dentro; Estrai lo apre in una cartella nuova, senza toccare quello che c'è. Comprimi crea un .zip, senza password. Un archivio che una volta estratto diventerebbe enorme, o che riempirebbe il telefono, non si apre: è fatto apposta per bloccarlo. Gli archivi 7z, rar, xz, bz2 e zst e gli zip cifrati con AES non si aprono ancora.",
     ),
     (
         "I limiti di questa versione",
@@ -138,6 +157,25 @@ mod test {
     /// salvate dall'app, deve essere trovabile se uno usa un file manager di terze parti». La
     /// guida dice la cartella col nome vero, come si arriva lì da un altro gestore di file e
     /// dalla Home, e che un file salvato sul suo file resta dov'era.
+    /// Piano del gestore dei file, compito 18: la guida dice le tre cose che non si vedono da
+    /// sole. Dove va quello che si elimina, che cosa vuol dire che un lavoro finisce tutto o non
+    /// lascia niente, e perché un archivio troppo grande non si apre.
+    #[test]
+    fn la_guida_dice_come_funzionano_file_e_archivi() {
+        let (_, testo) = PARTI.iter().find(|(titolo, _)| *titolo == "File e archivi").expect("manca «File e archivi»");
+        for pezzo in
+            ["Cestino", "30 giorni", "sostituisce", "«Verbale (2).docx»", "a metà", "Annulla", ".zip", ".tar.gz", "riempirebbe il telefono", "7z"]
+        {
+            assert!(testo.contains(pezzo), "manca «{pezzo}» in: {testo}");
+        }
+        // Tutta la guida ha la sua traduzione: nessuna parte resta in italiano nelle altre lingue.
+        for (titolo, testo) in PARTI {
+            for scritto in [titolo, testo] {
+                assert!(tascabile_touch::lingua::tradotto(scritto), "senza traduzione: {}…", scritto.chars().take(60).collect::<String>());
+            }
+        }
+    }
+
     #[test]
     fn la_guida_dice_dove_vanno_i_file_col_nome_vero_della_cartella() {
         let (_, testo) = PARTI.iter().find(|(titolo, _)| *titolo == "Dove vanno i file").expect("manca «Dove vanno i file»");

@@ -50,6 +50,13 @@ pub(crate) struct AperturaFoglio {
     chiave: Option<String>,
 }
 
+impl AperturaFoglio {
+    /// Il file (o l'URI) del foglio di calcolo che si sta aprendo.
+    pub(crate) fn chiave(&self) -> Option<&str> {
+        self.chiave.as_deref()
+    }
+}
+
 /// Il foglio di calcolo aperto: la cartella, la scheda che si vede, le sue misure, dove si guarda
 /// (la parte che scorre, in pixel del foglio dall'inizio delle righe e colonne non bloccate) e lo
 /// zoom, la cella toccata.

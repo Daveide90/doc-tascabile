@@ -9,6 +9,8 @@
 1. `Cargo.toml`: `zip = "=9.2.3"` al posto di `zip = "3"`, con le stesse feature (solo `deflate`).
 2. `src/package.rs`, `Package::open_limited`: in zip 9 `ZipFile::name()` restituisce un `Result`. Una voce col nome illeggibile si salta con un avviso nel registro, come già le voci che non si leggono.
 
+3. `src/fonts.rs`, `embedded_fonts`: restituisce sempre un elenco vuoto (costante `TASCABILE_SENZA_CARATTERI_INCORPORATI`). Il motore mette i caratteri incorporati nel suo database, che è uno per tutta l'app: un falso «Calibri» dentro un documento resterebbe per tutti quelli aperti dopo (audit del 27/11, D4). L'app li toglieva dagli archivi zip prima di darli al motore, ma un Word in un solo file XML con uno zip in coda passava (revisione dell'11/12/2026): si chiude alla fonte, per ogni formato. Le parti dei caratteri restano nel documento, per riscriverlo com'era. Questa modifica resta anche quando il motore passa a zip 9.
+
 Le prove del crate (`#[cfg(test)]` e `tests/`) non sono copiate o adattate: questa copia non è un membro del workspace e non si compilano.
 
 **Da togliere** quando il motore passa da sé a zip 9 o più (aggiornando il commit nel workspace); da rifare se il commit del motore cambia.

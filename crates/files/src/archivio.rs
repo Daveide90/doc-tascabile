@@ -36,8 +36,12 @@ pub struct Tetti {
     pub totale_testo: u64,
     /// Byte decompressi al massimo in tutto l'archivio.
     pub totale: u64,
-    /// Elementi XML al massimo in tutte le voci di testo, contati dai «<».
+    /// Elementi XML al massimo in tutto l'archivio: i «<» seguiti da un nome, e dove la marcatura
+    /// è fitta tutte le coppie di «<» e «>».
     pub elementi: u64,
+    /// Attributi XML al massimo in tutto l'archivio: gli «=» seguiti da una virgoletta o da un
+    /// apice, anche con degli spazi in mezzo.
+    pub attributi: u64,
 }
 
 /// Perché un archivio non passa. Il genere va nella diagnosi; il messaggio sullo schermo lo
@@ -52,6 +56,7 @@ pub enum ErroreZip {
     VoceTroppoGrande,
     TroppoGrande,
     TroppiElementi,
+    TroppiAttributi,
     CompressioneIgnota,
     /// L'intestazione locale di una voce (davanti ai suoi dati) non dice quello che dice la
     /// directory centrale (in fondo), oppure due voci hanno lo stesso nome, si sovrappongono o una
@@ -69,6 +74,7 @@ impl ErroreZip {
             ErroreZip::VoceTroppoGrande => "zip con una voce troppo grande",
             ErroreZip::TroppoGrande => "zip troppo grande decompresso",
             ErroreZip::TroppiElementi => "zip con troppi elementi XML",
+            ErroreZip::TroppiAttributi => "zip con troppi attributi XML",
             ErroreZip::CompressioneIgnota => "zip con una compressione non gestita",
             ErroreZip::Incoerente => "zip con intestazioni che non coincidono",
         }
@@ -126,13 +132,34 @@ pub fn voci_dichiarate(b: &[u8], tetto: u64) -> Result<(), ErroreZip> {
     Ok(())
 }
 
+/// Come [`voci_dichiarate`], per un archivio che non sta in memoria (gli archivi dell'utente possono
+/// pesare dei GB): lo legge una volta, a pezzi di 1 MiB. Ogni pezzo si guarda insieme alla coda di
+/// quello prima, così una fine d'archivio a cavallo fra due pezzi si vede intera.
+pub fn voci_dichiarate_nel_file(mut file: impl Read, tetto: u64) -> Result<(), ErroreZip> {
+    const PEZZO: u64 = 1 << 20;
+    // Dalla firma all'ultimo campo ci sono 40 byte: con 64 di coda ogni fine si vede intera.
+    const CODA: usize = 64;
+    let mut finestra = Vec::with_capacity(PEZZO as usize + CODA);
+    loop {
+        let letti = (&mut file).take(PEZZO).read_to_end(&mut finestra).map_err(|_| ErroreZip::Rovinato)?;
+        voci_dichiarate(&finestra, tetto)?;
+        if letti == 0 {
+            return Ok(());
+        }
+        finestra.drain(..finestra.len().saturating_sub(CODA));
+    }
+}
+
 /// Quanti byte iniziali bastano per dire se una voce è testo.
 const INIZIO_DA_GUARDARE: usize = 4096;
 
-/// Se i primi byte di una voce sono di testo (XML): dopo un eventuale BOM e degli spazi, «<», in
-/// UTF-8 o in UTF-16 (anche UTF-16 senza BOM, che i lettori riconoscono da «<» e uno zero). None
-/// se non si può ancora dire (sono arrivati pochi byte e non è la fine). Una voce vuota, o di soli
-/// spazi, è testo: il tetto più basso.
+/// Se i primi byte di una voce sono di testo: dopo un eventuale BOM e degli spazi, «<», in UTF-8 o
+/// in UTF-16 (anche UTF-16 senza BOM, che i lettori riconoscono da «<» e uno zero); oppure
+/// qualsiasi cosa che si legga come testo UTF-8 senza byte a zero, anche se non comincia con «<»
+/// (audit del 27/11, D1: i lettori dei motori saltano quello che c'è prima del primo elemento, e
+/// «x<p:sld>…» contava come binario). None se non si può ancora dire (sono arrivati pochi byte e
+/// non è la fine). Una voce vuota, o di soli spazi, è testo: il tetto più basso. Decide solo i
+/// tetti dei byte: elementi e attributi si contano in ogni voce.
 fn e_testo(inizio: &[u8], tutto: bool) -> Option<bool> {
     let non_si_sa = || if tutto || inizio.len() >= INIZIO_DA_GUARDARE { Some(true) } else { None };
     if inizio.starts_with(&[0x00, b'<']) {
@@ -156,8 +183,93 @@ fn e_testo(inizio: &[u8], tutto: bool) -> Option<bool> {
     }
     let dopo_il_bom = inizio.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(inizio);
     match dopo_il_bom.iter().find(|c| !c.is_ascii_whitespace()) {
-        Some(c) => Some(*c == b'<'),
+        Some(b'<') => Some(true),
         None => non_si_sa(),
+        Some(_) if inizio.contains(&0) => Some(false),
+        Some(_) => match std::str::from_utf8(inizio) {
+            Ok(_) => non_si_sa(),
+            // Un carattere tagliato dalla fine della finestra: fin qui è testo.
+            Err(e) if e.error_len().is_none() && !tutto => non_si_sa(),
+            Err(_) => Some(false),
+        },
+    }
+}
+
+/// I motivi dell'XML contati in una voce mentre passa, anche a cavallo fra un pezzo e l'altro.
+///
+/// Un elemento, nella forma solita, è «<» seguito da quello con cui comincia un nome (una
+/// lettera, `_`, `:`), da `/`, `!` o `?`; in UTF-16 fra un carattere e l'altro c'è uno zero, e
+/// conta anche così. Nei binari veri (immagini, video) capita di rado: in 40 MB di byte qualsiasi
+/// circa 36.000 volte, contro tetti di milioni.
+///
+/// Ma il lettore dei motori (quick-xml) prende per elemento «<» seguito da qualunque cosa: «<1/>»
+/// e «< />» fanno un nodo come gli altri (revisione dell'11/12). Contare ogni «<» non si può: i
+/// byte di un'immagine ne hanno uno ogni 256, e una presentazione piena di foto supererebbe il
+/// tetto. Allora la voce si guarda a finestre di 64 KiB: dove le coppie di «<» e «>» sono fitte
+/// (più di una ogni 128 byte, il doppio di quello che capita nei byte qualsiasi) è marcatura, e
+/// si contano tutte; altrove vale la forma solita. Un elemento vuole tutti e due i segni:
+/// un'immagine tutta del grigio «<» non ne ha nessuno.
+///
+/// Un attributo è «=» seguito, dopo eventuali spazi (che il lettore accetta), da una virgoletta
+/// o da un apice.
+#[derive(Default)]
+struct Motivi {
+    prima: u8,
+    /// Dopo un «=» e gli spazi (o gli zeri dell'UTF-16) che lo seguono: la virgoletta che arriva
+    /// apre il valore di un attributo.
+    dopo_uguale: bool,
+    /// La finestra in corso: quanti byte, quanti «<», quanti «>», quanti elementi nella forma solita.
+    byte: u64,
+    aperti: u64,
+    chiusi: u64,
+    soliti: u64,
+}
+
+/// Quanti byte ha una finestra del conto degli elementi.
+const FINESTRA_DEI_MOTIVI: u64 = 64 * 1024;
+/// In una finestra con più di una coppia «<», «>» ogni tanti byte si contano tutte le coppie.
+const BYTE_PER_COPPIA: u64 = 128;
+
+impl Motivi {
+    /// Gli elementi delle finestre che si chiudono in `pezzo` e gli attributi che cominciano in
+    /// `pezzo` (o a cavallo con quello di prima).
+    fn conta(&mut self, pezzo: &[u8]) -> (u64, u64) {
+        let (mut elementi, mut attributi) = (0u64, 0u64);
+        for &c in pezzo {
+            if self.prima == b'<' && (c.is_ascii_alphabetic() || matches!(c, b'_' | b':' | b'/' | b'!' | b'?' | 0)) {
+                self.soliti += 1;
+            }
+            match c {
+                b'<' => self.aperti += 1,
+                b'>' => self.chiusi += 1,
+                _ => {}
+            }
+            if c == b'=' {
+                self.dopo_uguale = true;
+            } else if self.dopo_uguale {
+                if matches!(c, b'"' | b'\'') {
+                    attributi += 1;
+                    self.dopo_uguale = false;
+                } else if !(c.is_ascii_whitespace() || c == 0) {
+                    self.dopo_uguale = false;
+                }
+            }
+            self.prima = c;
+            self.byte += 1;
+            if self.byte == FINESTRA_DEI_MOTIVI {
+                elementi += self.chiudi_la_finestra();
+            }
+        }
+        (elementi, attributi)
+    }
+
+    /// Gli elementi della finestra in corso, che si chiude qui: alla fine di una finestra piena e
+    /// alla fine della voce.
+    fn chiudi_la_finestra(&mut self) -> u64 {
+        let coppie = self.aperti.min(self.chiusi);
+        let elementi = if coppie * BYTE_PER_COPPIA > self.byte { coppie.max(self.soliti) } else { self.soliti };
+        (self.byte, self.aperti, self.chiusi, self.soliti) = (0, 0, 0, 0);
+        elementi
     }
 }
 
@@ -194,15 +306,19 @@ struct Conto {
     totale: u64,
     di_testo: u64,
     elementi: u64,
+    attributi: u64,
 }
 
 impl Conto {
-    /// Decomprime una voce in streaming, contando byte ed elementi; si ferma appena un tetto è
-    /// superato.
+    /// Decomprime una voce in streaming, contando byte, elementi e attributi; si ferma appena un
+    /// tetto è superato. Elementi e attributi si contano in ogni voce, anche in quelle che dai
+    /// primi byte sembrano binarie (audit del 27/11, D1): che cosa leggere come XML lo decidono i
+    /// motori dalle relazioni del pacchetto, non da come comincia la voce né dal suo nome.
     fn voce(&mut self, mut voce: impl Read, tetti: &Tetti) -> Result<(), ErroreZip> {
         let mut buffer = vec![0u8; 64 * 1024];
         let mut inizio: Vec<u8> = Vec::new();
         let mut testo: Option<bool> = None;
+        let mut motivi = Motivi::default();
         let mut n = 0u64;
         loop {
             let k = match voce.read(&mut buffer) {
@@ -216,14 +332,17 @@ impl Conto {
                 testo = e_testo(&inizio, false);
             }
             n += k as u64;
-            // Finché non si sa, vale il testo: il tetto più basso, e gli elementi contano.
+            // Finché non si sa, vale il testo: il tetto più basso.
             let genere = testo.unwrap_or(true);
-            if genere {
-                self.elementi += letti.iter().filter(|&&c| c == b'<').count() as u64;
-            }
+            let (elementi, attributi) = motivi.conta(letti);
+            self.elementi += elementi;
+            self.attributi += attributi;
             self.oltre(n, genere, tetti)?;
         }
         let genere = testo.or_else(|| e_testo(&inizio, true)).unwrap_or(true);
+        // L'ultima finestra, che non è arrivata a riempirsi.
+        self.elementi += motivi.chiudi_la_finestra();
+        self.oltre(n, genere, tetti)?;
         self.totale += n;
         if genere {
             self.di_testo += n;
@@ -242,6 +361,9 @@ impl Conto {
         if self.elementi > tetti.elementi {
             return Err(ErroreZip::TroppiElementi);
         }
+        if self.attributi > tetti.attributi {
+            return Err(ErroreZip::TroppiAttributi);
+        }
         Ok(())
     }
 }
@@ -253,11 +375,25 @@ mod test {
 
     const MB: u64 = 1024 * 1024;
     /// I tetti dei documenti Word: tutte le voci come testo.
-    const WORD: Tetti =
-        Tetti { voci: 2_000, voce_testo: 32 * MB, voce_binaria: 32 * MB, totale_testo: 64 * MB, totale: 64 * MB, elementi: 2_000_000 };
+    const WORD: Tetti = Tetti {
+        voci: 2_000,
+        voce_testo: 32 * MB,
+        voce_binaria: 32 * MB,
+        totale_testo: 64 * MB,
+        totale: 64 * MB,
+        elementi: 2_000_000,
+        attributi: 4_000_000,
+    };
     /// I tetti delle presentazioni: le immagini e i video possono essere grandi, il testo no.
-    const SLIDE: Tetti =
-        Tetti { voci: 10_000, voce_testo: 32 * MB, voce_binaria: 256 * MB, totale_testo: 96 * MB, totale: 320 * MB, elementi: 2_000_000 };
+    const SLIDE: Tetti = Tetti {
+        voci: 10_000,
+        voce_testo: 32 * MB,
+        voce_binaria: 256 * MB,
+        totale_testo: 96 * MB,
+        totale: 320 * MB,
+        elementi: 2_000_000,
+        attributi: 4_000_000,
+    };
     const CENTRALE: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
 
     /// Un archivio con queste voci, compresse.
@@ -297,6 +433,34 @@ mod test {
         b[n - 22 + 8..n - 22 + 12].copy_from_slice(&[0x60, 0xEA, 0x60, 0xEA]);
         assert_eq!(controlla(&b, &WORD), Err(ErroreZip::TroppeVoci));
         assert_eq!(controlla(&b, &SLIDE), Err(ErroreZip::TroppeVoci));
+    }
+
+    #[test]
+    fn le_voci_dichiarate_si_contano_anche_a_pezzi() {
+        const MIB: usize = 1 << 20;
+        // Una fine d'archivio zip64 che dichiara 5.000 voci, messa a cavallo del confine fra il
+        // primo e il secondo pezzo, in ogni posizione.
+        for prima_del_confine in (0..=70).chain([MIB - 1, MIB]) {
+            let mut b = vec![b'x'; 3 * MIB];
+            let p = MIB - prima_del_confine;
+            b[p..p + 4].copy_from_slice(&FINE64);
+            b[p + 24..p + 32].copy_from_slice(&5_000u64.to_le_bytes());
+            b[p + 32..p + 40].copy_from_slice(&5_000u64.to_le_bytes());
+            assert_eq!(voci_dichiarate(&b, 2_000), Err(ErroreZip::TroppeVoci));
+            assert_eq!(voci_dichiarate_nel_file(b.as_slice(), 2_000), Err(ErroreZip::TroppeVoci), "a {prima_del_confine} byte dal confine");
+            assert_eq!(voci_dichiarate_nel_file(b.as_slice(), 10_000), Ok(()), "a {prima_del_confine} byte dal confine");
+        }
+        // Tagliata dalla fine del file: i campi che non ci sono non contano, come nel file intero.
+        let mut b = vec![b'x'; MIB + 30];
+        b[MIB..MIB + 4].copy_from_slice(&FINE64);
+        assert_eq!(voci_dichiarate_nel_file(b.as_slice(), 2_000), voci_dichiarate(&b, 2_000));
+        assert_eq!(voci_dichiarate_nel_file(&b""[..], 2_000), Ok(()));
+        // Un archivio vero, con le voci dichiarate dalla fine normale.
+        let voci: Vec<(String, &[u8])> = (0..30).map(|i| (format!("{i}.txt"), &b"x"[..])).collect();
+        let voci: Vec<(&str, &[u8])> = voci.iter().map(|(n, b)| (n.as_str(), *b)).collect();
+        let b = archivio(&voci);
+        assert_eq!(voci_dichiarate_nel_file(b.as_slice(), 29), Err(ErroreZip::TroppeVoci));
+        assert_eq!(voci_dichiarate_nel_file(b.as_slice(), 30), Ok(()));
     }
 
     #[test]
@@ -525,6 +689,78 @@ mod test {
         assert_eq!(controlla(&archivio(&quattro[..3]), &SLIDE), Ok(()));
     }
 
+    /// Audit del 27/11, D1: i tetti dell'XML valgono per come i motori leggono, non per come
+    /// comincia la voce. I loro lettori saltano quello che c'è prima del primo elemento e non
+    /// guardano che cosa dice il nome: una voce che cominciava con una lettera, o con la firma di
+    /// un'immagine, contava come binaria (tetti alti, elementi non contati) e poi si leggeva come
+    /// XML. E gli attributi non si contavano affatto: un elemento solo con milioni di attributi
+    /// passava.
+    #[test]
+    fn audit_d1_l_xml_si_conta_comunque_cominci_e_con_gli_attributi() {
+        let di = |nome: &str, byte: &[u8]| controlla(&archivio(&[(nome, byte)]), &SLIDE);
+        let tre_milioni = "<p/>".repeat(3_000_000);
+        // Una lettera prima dell'elemento radice.
+        let dopo_una_lettera = [b"x<p:sld>".as_slice(), tre_milioni.as_bytes()].concat();
+        assert_eq!(di("ppt/slides/slide1.xml", &dopo_una_lettera), Err(ErroreZip::TroppiElementi));
+        // La firma di un'immagine davanti, e il nome di un'immagine.
+        let dopo_una_firma = [b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(), tre_milioni.as_bytes()].concat();
+        assert_eq!(di("ppt/media/image1.png", &dopo_una_firma), Err(ErroreZip::TroppiElementi));
+        // In UTF-16 gli elementi si contano lo stesso.
+        let in_utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("<a>".repeat(2_500_000).encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(di("ppt/slides/slide1.xml", &in_utf16), Err(ErroreZip::TroppiElementi));
+        // Un elemento solo, con cinque milioni di attributi (25 MB): con le virgolette e con gli apici.
+        for attributo in [" a=\"\"", " a=''"] {
+            let attributi = [b"<p:sld".as_slice(), attributo.repeat(5_000_000).as_bytes(), b"/>"].concat();
+            assert_eq!(di("ppt/slides/slide1.xml", &attributi), Err(ErroreZip::TroppiAttributi), "{attributo}");
+        }
+        let attributi_in_utf16: Vec<u8> =
+            [0xFF, 0xFE].into_iter().chain(format!("<a{}/>", " b=\"\"".repeat(4_100_000)).encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert!(attributi_in_utf16.len() < 96 * MB as usize);
+        let in_tre_voci: Vec<(String, &[u8])> =
+            attributi_in_utf16.chunks(30 * MB as usize).enumerate().map(|(i, b)| (format!("ppt/slides/slide{i}.xml"), b)).collect();
+        let in_tre_voci: Vec<(&str, &[u8])> = in_tre_voci.iter().map(|(n, b)| (n.as_str(), *b)).collect();
+        assert_eq!(controlla(&archivio(&in_tre_voci), &SLIDE), Err(ErroreZip::TroppiAttributi));
+        // Del testo che non comincia con «<» ha il tetto del testo, non quello dei binari.
+        assert_eq!(di("ppt/media/media1.bin", &vec![b'x'; 33 * MB as usize]), Err(ErroreZip::VoceTroppoGrande));
+
+        // Revisione dell'11/12: il lettore dei motori (quick-xml) prende per elemento «<» seguito
+        // da qualunque cosa, anche da una cifra o da uno spazio, e accetta gli spazi attorno
+        // all'uguale di un attributo. Il conto guardava solo le forme solite, e così «<1/>» e
+        // « a= ""» passavano a milioni. Anche con due byte davanti che fanno sembrare la voce
+        // un binario.
+        for elemento in ["<1/>", "< />", "<é/>"] {
+            let strani = elemento.repeat(3_000_000);
+            assert_eq!(di("ppt/slides/slide1.xml", strani.as_bytes()), Err(ErroreZip::TroppiElementi), "{elemento}");
+            let dopo_uno_zero = [b"x\0".as_slice(), strani.as_bytes()].concat();
+            assert_eq!(di("ppt/slides/slide1.xml", &dopo_uno_zero), Err(ErroreZip::TroppiElementi), "{elemento} dopo uno zero");
+        }
+        for attributo in [" a= \"\"", " a =\t''", " a\n=\n\"\""] {
+            let attributi = [b"x\0<p:sld".as_slice(), attributo.repeat(4_100_000).as_bytes(), b"/>"].concat();
+            assert_eq!(di("ppt/slides/slide1.xml", &attributi), Err(ErroreZip::TroppiAttributi), "{attributo:?}");
+        }
+
+        // I binari veri passano come prima. Byte vari (un video, un'immagine compressa): i motivi
+        // dell'XML ci capitano di rado.
+        let mut seme = 0x9E37_79B9u32;
+        let vari: Vec<u8> = (0..40 * MB as usize)
+            .map(|_| {
+                seme ^= seme << 13;
+                seme ^= seme >> 17;
+                seme ^= seme << 5;
+                (seme >> 8) as u8
+            })
+            .collect();
+        let senza_compressione = |nome: &str, byte: &[u8]| controlla(&archivio_con(&[(nome, byte)], zip::CompressionMethod::Stored), &SLIDE);
+        assert_eq!(senza_compressione("ppt/media/media1.mp4", &vari), Ok(()));
+        // Un'immagine non compressa tutta dello stesso grigio, che è il byte «<»: nessun elemento.
+        let grigia = [b"BM\0\0".as_slice(), &vec![b'<'; 40 * MB as usize]].concat();
+        assert_eq!(senza_compressione("ppt/media/image1.bmp", &grigia), Ok(()));
+        // E un documento grande vero: 650.000 elementi e 440.000 attributi, il massimo trovato
+        // fra 817 documenti veri (misura dell'11/12/2026).
+        let grande = format!("<w:document>{}{}</w:document>", "<w:p w:a=\"1\"/>".repeat(440_000), "<w:r/>".repeat(210_000));
+        assert_eq!(controlla(&archivio(&[("word/document.xml", grande.as_bytes())]), &WORD), Ok(()));
+    }
+
     #[test]
     fn il_testo_si_riconosce_dai_primi_byte() {
         assert_eq!(e_testo(b"<?xml version", false), Some(true));
@@ -543,5 +779,59 @@ mod test {
         assert_eq!(e_testo(b"   ", false), None);
         assert_eq!(e_testo(b"   ", true), Some(true));
         assert_eq!(e_testo(b"", true), Some(true));
+        // Audit del 27/11, D1: testo che non comincia con «<» (i lettori dei motori saltano
+        // quello che c'è prima del primo elemento).
+        assert_eq!(e_testo(b"x<p:sld>", true), Some(true));
+        assert_eq!(e_testo(b"x<p:sld>", false), None, "pochi byte: potrebbe arrivare altro");
+        assert_eq!(e_testo(&[b'x'; INIZIO_DA_GUARDARE], false), Some(true));
+        assert_eq!(e_testo("application/vnd.oasis.opendocument.text".as_bytes(), true), Some(true));
+        assert_eq!(e_testo("perché <a/>".as_bytes(), true), Some(true));
+        // Un carattere tagliato dalla fine della finestra è ancora testo; uno sbagliato no.
+        let mut tagliato = vec![b'x'; INIZIO_DA_GUARDARE - 1];
+        tagliato.push(0xC3);
+        assert_eq!(e_testo(&tagliato, false), Some(true));
+        assert_eq!(e_testo(&[b'x', 0xC3], true), Some(false));
+        assert_eq!(e_testo(&[b'x', 0xFF, b'<'], true), Some(false));
+        assert_eq!(e_testo(b"BM\0\0<<<<", true), Some(false), "un byte a zero: binario");
+    }
+
+    /// Il conto di un testo dato in questi pezzi, con l'ultima finestra chiusa.
+    fn motivi_di(pezzi: &[&[u8]]) -> (u64, u64) {
+        let mut m = Motivi::default();
+        let (mut elementi, mut attributi) = (0, 0);
+        for pezzo in pezzi {
+            let (e, a) = m.conta(pezzo);
+            elementi += e;
+            attributi += a;
+        }
+        (elementi + m.chiudi_la_finestra(), attributi)
+    }
+
+    #[test]
+    fn i_motivi_dell_xml_si_contano_anche_a_cavallo_dei_pezzi() {
+        let testo = "<a b=\"1\" c='2'><d/></a><!-- e --><?f?> 3 < 4 = \"5\"";
+        let tutto = motivi_di(&[testo.as_bytes()]);
+        assert_eq!(tutto, (5, 3), "cinque elementi (sei «<», ma «< 4» non ha il suo «>»); tre attributi, anche «= \"5\"» con lo spazio");
+        // Spezzato in ogni punto, e un byte alla volta: lo stesso conto.
+        for taglio in 0..testo.len() {
+            assert_eq!(motivi_di(&[&testo.as_bytes()[..taglio], &testo.as_bytes()[taglio..]]), tutto, "tagliato a {taglio}");
+        }
+        let uno_alla_volta: Vec<&[u8]> = testo.as_bytes().chunks(1).collect();
+        assert_eq!(motivi_di(&uno_alla_volta), tutto);
+        // In UTF-16 fra un carattere e l'altro c'è uno zero: lì conta ogni «<» (anche «< 4», che
+        // in un XML vero non può esserci), per prudenza.
+        let utf16: Vec<u8> = testo.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(motivi_di(&[&utf16]), (6, 3));
+        let utf16: Vec<u8> = testo.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(motivi_di(&[&utf16]), (6, 3));
+        // La marcatura rada si conta nella forma solita; quella fitta tutta, anche se strana; i
+        // soli «<», senza «>», non sono elementi.
+        let rada = format!("<a>{}</a>", "x".repeat(4_000));
+        assert_eq!(motivi_di(&[rada.as_bytes()]).0, 2);
+        assert_eq!(motivi_di(&["<1/>< />".repeat(1_000).as_bytes()]).0, 2_000);
+        assert_eq!(motivi_di(&[&[b'<'; 100_000]]).0, 0);
+        // A cavallo di due finestre il conto non perde niente.
+        let lungo = "<p/>".repeat(40_000);
+        assert_eq!(motivi_di(&[lungo.as_bytes()]).0, 40_000);
     }
 }

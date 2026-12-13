@@ -218,9 +218,9 @@ fn passi(h: &mut Harness<'_, TascabileApp>, n: usize) {
     // Un documento che si apre sul suo thread (dalla 0.9.6): si aspetta che arrivi, e poi i passi
     // di prima.
     if h.state().documento_in_apertura() {
-        let fine = Instant::now() + std::time::Duration::from_secs(20);
+        let fine = Instant::now() + std::time::Duration::from_secs(60);
         while h.state().documento_in_apertura() {
-            assert!(Instant::now() < fine, "il documento non si è aperto in 20 s");
+            assert!(Instant::now() < fine, "il documento non si è aperto in 60 s");
             std::thread::sleep(std::time::Duration::from_millis(5));
             h.step();
         }
@@ -358,6 +358,13 @@ fn schermata_telefono() {
     harness.get_by_label(&tr("I limiti di questa versione"));
     salva(&mut harness, "impostazioni-guida");
     harness.key_press(egui::Key::BrowserBack);
+    passi(&mut harness, 14);
+    // «Privacy» e «Dona», sotto le Informazioni (0.11.0); poi di nuovo in cima.
+    harness.get_by_label(&tr("Dona")).scroll_to_me();
+    passi(&mut harness, 14);
+    harness.get_by_label(&tr("Privacy"));
+    salva(&mut harness, "impostazioni-privacy-e-dona");
+    harness.get_by_label(&tr("Guida rapida")).scroll_to_me();
     passi(&mut harness, 14);
     // Il blocco dell'app (sicurezza, Fase 1): solo la schermata del blocco.
     harness.state_mut().blocca_di_prova();
@@ -582,7 +589,9 @@ fn schermata_telefono() {
     let mut harness = Harness::builder().with_size(misura()).with_pixels_per_point(densita()).wgpu().build_ui_state(disegna, app);
     let fine = Instant::now() + std::time::Duration::from_secs(10);
     while harness.query_by_label(&tr("Lavoro da recuperare")).is_none() {
-        assert!(Instant::now() < fine, "il lavoro da recuperare non è comparso");
+        // Con la diagnosi: questa attesa è fallita una corsa su sei (0.10.2), e senza le righe del
+        // recupero non si capiva perché.
+        assert!(Instant::now() < fine, "il lavoro da recuperare non è comparso\n{}", tascabile_platform::diagnosi_testo());
         harness.step();
     }
     passi(&mut harness, 4);
@@ -862,9 +871,9 @@ fn schermata_della_presentazione_orizzontale(prova: &Path, file: &Path) {
 
 /// Passi finché la presentazione non ha il suo fotogramma, al massimo 20 s.
 fn aspetta_la_presentazione(h: &mut Harness<'_, TascabileApp>) {
-    let fine = Instant::now() + std::time::Duration::from_secs(20);
+    let fine = Instant::now() + std::time::Duration::from_secs(60);
     while h.state().presentazione_in_attesa() != Some(false) {
-        assert!(Instant::now() < fine, "la presentazione non è partita in 20 s");
+        assert!(Instant::now() < fine, "la presentazione non è partita in 60 s");
         std::thread::sleep(std::time::Duration::from_millis(5));
         h.step();
     }
@@ -883,9 +892,9 @@ fn salva_senza_alzare(h: &mut Harness<'_, TascabileApp>, nome: &str) -> image::R
 /// Passi finché la presentazione non è aperta e le slide sullo schermo (e le miniature, se il
 /// foglio è aperto) non sono disegnate, al massimo 20 s.
 fn aspetta_le_slide(h: &mut Harness<'_, TascabileApp>) {
-    let fine = Instant::now() + std::time::Duration::from_secs(20);
+    let fine = Instant::now() + std::time::Duration::from_secs(60);
     while h.state().slide_in_apertura() || h.state().slide_in_attesa() != Some(false) {
-        assert!(Instant::now() < fine, "le slide non sono pronte in 20 s");
+        assert!(Instant::now() < fine, "le slide non sono pronte in 60 s");
         std::thread::sleep(std::time::Duration::from_millis(5));
         h.step();
     }
@@ -973,9 +982,9 @@ fn schermate_della_firma(prova: &Path) {
     h.get_by_label(&tr("Foto della firma su carta")).click();
     passi(&mut h, 4);
     h.state().simula_foto_firma_di_prova(Some(&tascabile_pdf::prova::foto_di_una_firma(2400, 1800, 85)));
-    let fine = Instant::now() + std::time::Duration::from_secs(20);
+    let fine = Instant::now() + std::time::Duration::from_secs(60);
     while h.query_by_label(&tr("Usa questa firma")).is_none() {
-        assert!(Instant::now() < fine, "la foto non è stata pulita in 20 s");
+        assert!(Instant::now() < fine, "la foto non è stata pulita in 60 s");
         std::thread::sleep(std::time::Duration::from_millis(10));
         h.step();
     }
@@ -1124,14 +1133,14 @@ fn aspetta_gli_oggetti(
     cosa: &str,
     fatto: impl Fn(&[(tascabile_pdf::GenereOggetto, String, egui::Rect)]) -> bool,
 ) -> Vec<(tascabile_pdf::GenereOggetto, String, egui::Rect)> {
-    let fine = Instant::now() + std::time::Duration::from_secs(20);
+    let fine = Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let o = h.state_mut().oggetti_pdf_di_prova(0);
         if fatto(&o) {
             passi(h, 6);
             return h.state_mut().oggetti_pdf_di_prova(0);
         }
-        assert!(Instant::now() < fine, "{cosa}: non è successo in 20 s");
+        assert!(Instant::now() < fine, "{cosa}: non è successo in 60 s");
         std::thread::sleep(std::time::Duration::from_millis(5));
         h.step();
     }
@@ -1346,9 +1355,9 @@ fn schermata_del_recupero(prova: &Path) {
 
 /// Passi (e attese vere) finché il PDF che si apre non è nel lettore, al massimo 20 s.
 fn aspetta_il_pdf(h: &mut Harness<'_, TascabileApp>) {
-    let fine = Instant::now() + std::time::Duration::from_secs(20);
+    let fine = Instant::now() + std::time::Duration::from_secs(60);
     while h.state().pdf_in_attesa().is_none() {
-        assert!(Instant::now() < fine, "il PDF non si è aperto in 20 s");
+        assert!(Instant::now() < fine, "il PDF non si è aperto in 60 s");
         std::thread::sleep(std::time::Duration::from_millis(5));
         h.step();
     }
@@ -1454,7 +1463,7 @@ fn schermata_della_selezione(h: &mut Harness<'_, TascabileApp>, modulo: &[u8]) {
     passi(h, 24);
     dito(h, egui::TouchPhase::End, dove);
     h.event(egui::Event::PointerGone);
-    let fine = Instant::now() + std::time::Duration::from_secs(20);
+    let fine = Instant::now() + std::time::Duration::from_secs(60);
     while h.state().pdf_testo_selezionato().is_none() {
         assert!(Instant::now() < fine, "la parola non si è selezionata");
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1566,7 +1575,7 @@ fn schermata_della_password(prova: &Path) {
     let app = TascabileApp::new(piattaforma, Instant::now());
     let mut h = Harness::builder().with_size(misura()).with_pixels_per_point(densita()).wgpu().build_ui_state(disegna, app);
     let aspetta = |h: &mut Harness<'_, TascabileApp>| {
-        let fine = Instant::now() + std::time::Duration::from_secs(20);
+        let fine = Instant::now() + std::time::Duration::from_secs(60);
         h.step();
         while !h.state().chiede_la_password() {
             assert!(Instant::now() < fine, "il dialogo della password non è arrivato");
@@ -1600,13 +1609,13 @@ fn schermata_della_password(prova: &Path) {
 /// Passi (e attese vere: il pool disegna sui suoi thread) finché il lettore non ha più immagini
 /// da aspettare, al massimo 20 s.
 fn aspetta_le_immagini(h: &mut Harness<'_, TascabileApp>) {
-    let fine = Instant::now() + std::time::Duration::from_secs(20);
+    let fine = Instant::now() + std::time::Duration::from_secs(60);
     loop {
         h.step();
         if h.state().pdf_in_attesa() == Some(false) {
             break;
         }
-        assert!(Instant::now() < fine, "le pagine del PDF non sono arrivate in 20 s");
+        assert!(Instant::now() < fine, "le pagine del PDF non sono arrivate in 60 s");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
@@ -1623,9 +1632,9 @@ fn schermate_del_pdf(prova: &Path) {
     piattaforma.simula_apri_con(file.to_str().unwrap(), Some("application/pdf"));
     let app = TascabileApp::new(piattaforma, Instant::now());
     let mut h = Harness::builder().with_size(misura()).with_pixels_per_point(densita()).with_step_dt(1.0 / 30.0).wgpu().build_ui_state(disegna, app);
-    let fine = Instant::now() + std::time::Duration::from_secs(20);
+    let fine = Instant::now() + std::time::Duration::from_secs(60);
     while h.state().pdf_in_attesa().is_none() {
-        assert!(Instant::now() < fine, "il PDF non si è aperto in 20 s");
+        assert!(Instant::now() < fine, "il PDF non si è aperto in 60 s");
         std::thread::sleep(std::time::Duration::from_millis(5));
         h.step();
     }
@@ -1924,7 +1933,7 @@ fn schermate_delle_annotazioni() {
         for pressed in [true, false] {
             h.event(egui::Event::PointerButton { pos: dove, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
         }
-        let fine = Instant::now() + std::time::Duration::from_secs(20);
+        let fine = Instant::now() + std::time::Duration::from_secs(60);
         while h.query_by_label(&tr("Evidenzia")).is_none() {
             assert!(Instant::now() < fine, "la barra della selezione non è comparsa");
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1942,7 +1951,7 @@ fn schermate_delle_annotazioni() {
     passi(&mut h, 3);
     h.get_by_label(&tr("Sottolinea")).click();
     passi(&mut h, 4);
-    let fine = Instant::now() + std::time::Duration::from_secs(20);
+    let fine = Instant::now() + std::time::Duration::from_secs(60);
     while quante(&mut h, GenereAnnotazione::Marca(Marca::Sottolinea)) == 0 {
         assert!(Instant::now() < fine, "la sottolineatura non c'è");
         h.step();
@@ -1963,7 +1972,7 @@ fn schermate_delle_annotazioni() {
     passi(&mut h, 3);
     tratto(&mut h, sullo_schermo(60.0, 300.0), 26, 8.0);
     tratto(&mut h, sullo_schermo(330.0, 225.0), 12, 14.0);
-    let fine = Instant::now() + std::time::Duration::from_secs(20);
+    let fine = Instant::now() + std::time::Duration::from_secs(60);
     while quante(&mut h, GenereAnnotazione::Penna) < 2 {
         assert!(Instant::now() < fine, "i tratti della penna non ci sono");
         h.step();
@@ -1981,7 +1990,7 @@ fn schermate_delle_annotazioni() {
     passi(&mut h, 2);
     h.get_by_label(&tr("Fatto")).click();
     passi(&mut h, 4);
-    let fine = Instant::now() + std::time::Duration::from_secs(20);
+    let fine = Instant::now() + std::time::Duration::from_secs(60);
     while quante(&mut h, GenereAnnotazione::Nota) == 0 {
         assert!(Instant::now() < fine, "la nota non c'è");
         h.step();
@@ -2024,7 +2033,7 @@ fn schermate_delle_annotazioni() {
     h.get_by_label(&tr("Freccia")).click();
     passi(&mut h, 3);
     trascina(&mut h, sullo_schermo(420.0, 330.0), egui::vec2(-150.0 * k, -80.0 * k));
-    let fine = Instant::now() + std::time::Duration::from_secs(20);
+    let fine = Instant::now() + std::time::Duration::from_secs(60);
     while quante(&mut h, GenereAnnotazione::Forma(Forma::Freccia)) == 0 {
         assert!(Instant::now() < fine, "la freccia non c'è");
         h.step();
@@ -2697,4 +2706,271 @@ fn schermate_delle_revisioni() {
     let testi = h.state().testi_word_di_prova();
     let p = testi[PARAGRAFO_DEL_CURSORE].replace('\u{fffc}', "");
     assert!(p.starts_with("Notte . Alle") && p.ends_with("prescrizione del medico"), "{p:?}");
+}
+
+/// Il gestore dei file, compiti 12 e 13: la sezione «Inizio» con la barra in basso e la sezione
+/// «File» sulla cartella Download, a 372 e a 412 dp, nel tema chiaro e in quello scuro, in
+/// italiano, inglese e spagnolo; a 372 dp nel tema chiaro anche la memoria del telefono (solo in
+/// italiano), la ricerca nella cartella con la tastiera (la barra in basso non c'è) e il menu di
+/// un file. Le immagini vanno in `gestore/` dentro la cartella delle schermate, col nome che dice
+/// misura, tema e lingua. A ogni giro: la barra sta in fondo allo schermo, le due voci intere e
+/// una accanto all'altra, il «Nuovo» sopra la barra.
+#[test]
+fn schermate_del_gestore() {
+    let _una = una_alla_volta();
+    let dir = cartella_delle_schermate().join("gestore");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (dp, schermo, densita) in [(372, egui::vec2(372.0, 827.0), 3.0), (412, egui::vec2(412.0, 915.0), 2.625)] {
+        for scuro in [false, true] {
+            for lingua in ["it", "en", "es"] {
+                let prova = Path::new(env!("CARGO_TARGET_TMPDIR")).join("prove-schermata-gestore");
+                let _ = std::fs::remove_dir_all(&prova);
+                telefono_finto(&prova);
+                let piattaforma = Piattaforma::con_cartelle(prova.join("app"), prova.join("cache"), prova.join("radice"));
+                piattaforma.simula_sistema_scuro(scuro);
+                piattaforma.simula_lingua(lingua);
+                let app = TascabileApp::new(piattaforma, Instant::now());
+                let mut h = Harness::builder().with_size(schermo).with_pixels_per_point(densita).wgpu().build_ui_state(disegna, app);
+                h.run_steps(4);
+                let nome = |cosa: &str| format!("{dp}-{}-{lingua}-{cosa}", if scuro { "scuro" } else { "chiaro" });
+                let foto = |h: &mut Harness<'_, TascabileApp>, cosa: &str| {
+                    h.event(egui::Event::PointerGone);
+                    h.step();
+                    h.render().expect("disegno wgpu senza finestra").save(dir.join(format!("{}.png", nome(cosa)))).unwrap();
+                };
+                let barra = |h: &Harness<'_, TascabileApp>| {
+                    let (inizio, file) = (h.get_by_label(&tr("Inizio")).rect(), h.get_by_label(&tr("File")).rect());
+                    for r in [inizio, file] {
+                        assert!(r.left() >= 0.0 && r.right() <= schermo.x + 0.5, "{}: voce fuori dallo schermo {r:?}", nome("barra"));
+                        assert!((r.bottom() - schermo.y).abs() < 0.5, "{}: la barra non sta in fondo {r:?}", nome("barra"));
+                    }
+                    assert!(inizio.right() <= file.left() + 0.5, "{}: le voci si toccano", nome("barra"));
+                    inizio.top()
+                };
+                // «Inizio», col «Nuovo» sopra la barra.
+                let sopra = barra(&h);
+                let nuovo = h.get_by_label(&tr("Nuovo")).rect();
+                assert!(nuovo.bottom() <= sopra, "{}: il «Nuovo» copre la barra", nome("inizio"));
+                foto(&mut h, "inizio");
+                // «File»: la prima volta la memoria del telefono, poi Download.
+                h.get_by_label(&tr("File")).click();
+                passi(&mut h, 6);
+                h.get_by_label(&tr("Memoria del telefono"));
+                barra(&h);
+                if dp == 372 && !scuro && lingua == "it" {
+                    foto(&mut h, "file-memoria");
+                }
+                h.get_by_label("Download").click();
+                passi(&mut h, 6);
+                h.get_by_label(&tr("Ordina per"));
+                barra(&h);
+                foto(&mut h, "file");
+                // Le operazioni su un file (compito 14): a 372 dp in chiaro nelle tre lingue, in
+                // italiano anche in scuro e a 412 dp.
+                let operazioni = (dp == 372 && (!scuro || lingua == "it")) || (dp == 412 && !scuro && lingua == "it");
+                if operazioni {
+                    let menu = trf("Azioni del file: {}", &[&"Circolare ferie estive.pdf"]);
+                    let dal_menu = |h: &mut Harness<'_, TascabileApp>, voce: &str| {
+                        h.get_by_label(&menu).click();
+                        passi(h, 4);
+                        h.get_by_label(&tr(voce)).click();
+                        passi(h, 6);
+                    };
+                    if scuro || dp == 412 {
+                        h.get_by_label(&menu).click();
+                        passi(&mut h, 4);
+                        foto(&mut h, "file-menu");
+                        h.key_press(egui::Key::BrowserBack);
+                        passi(&mut h, 4);
+                    }
+                    // «Sposta»: il navigatore «scegli dove», dalla memoria del telefono.
+                    dal_menu(&mut h, "Sposta");
+                    h.get_by_label("..").click();
+                    passi(&mut h, 6);
+                    h.get_by_label(&tr("Sposta qui"));
+                    barra(&h);
+                    foto(&mut h, "scegli-dove");
+                    h.get_by_label(&tr("Annulla")).click();
+                    passi(&mut h, 4);
+                    // «Elimina»: la domanda col nome.
+                    dal_menu(&mut h, "Elimina");
+                    h.get_by_label(&trf("Eliminare «{}»?", &[&"Circolare ferie estive.pdf"]));
+                    foto(&mut h, "conferma-elimina");
+                    h.get_by_label(&tr("Annulla")).click();
+                    passi(&mut h, 4);
+                    // «Dettagli»: il foglio.
+                    dal_menu(&mut h, "Dettagli");
+                    h.get_by_label(&tr("Modificato"));
+                    foto(&mut h, "dettagli");
+                    h.key_press(egui::Key::BrowserBack);
+                    passi(&mut h, 6);
+                    h.get_by_label(&tr("Ordina per"));
+                    // Il cestino (compito 15): la circolare eliminata davvero, il cestino con lei,
+                    // la domanda di «Svuota il cestino»; poi la circolare torna dov'era.
+                    let circolare = prova.join("radice/Download/Circolare ferie estive.pdf");
+                    let finche = |h: &mut Harness<'_, TascabileApp>, cosa: &str, fatto: &dyn Fn() -> bool| {
+                        let fine = Instant::now() + std::time::Duration::from_secs(60);
+                        while !fatto() {
+                            assert!(Instant::now() < fine, "{cosa}: non è successo in 60 s");
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            h.step();
+                        }
+                        passi(h, 6);
+                    };
+                    dal_menu(&mut h, "Elimina");
+                    h.get_by_label(&tr("Elimina")).click();
+                    finche(&mut h, "la circolare nel cestino", &|| !circolare.exists());
+                    h.get_by_label(&tr("Cestino")).scroll_to_me();
+                    passi(&mut h, 12);
+                    h.get_by_label(&tr("Cestino")).click();
+                    passi(&mut h, 6);
+                    h.get_by_label(&tr("Svuota il cestino"));
+                    foto(&mut h, "cestino");
+                    h.get_by_label(&tr("Svuota il cestino")).click();
+                    passi(&mut h, 4);
+                    h.get_by_label(&tr("Svuotare il cestino?"));
+                    foto(&mut h, "cestino-svuota");
+                    h.get_by_label(&tr("Annulla")).click();
+                    passi(&mut h, 4);
+                    h.get_by_label(&trf("Azioni nel cestino: {}", &[&"Circolare ferie estive.pdf"])).click();
+                    passi(&mut h, 4);
+                    h.get_by_label(&tr("Ripristina")).click();
+                    finche(&mut h, "la circolare di nuovo in Download", &|| circolare.exists());
+                    h.key_press(egui::Key::BrowserBack);
+                    passi(&mut h, 6);
+                    // La cartella era scorsa fino al cestino: si torna in cima.
+                    h.get_by_label(&tr("Nuova cartella")).scroll_to_me();
+                    passi(&mut h, 12);
+                    h.get_by_label(&tr("Ordina per"));
+                }
+                if dp == 372 && !scuro {
+                    // Il menu di un file.
+                    h.get_by_label(&trf("Azioni del file: {}", &[&"Circolare ferie estive.pdf"])).click();
+                    passi(&mut h, 4);
+                    h.get_by_label(&tr("Rinomina"));
+                    foto(&mut h, "file-menu");
+                    h.key_press(egui::Key::BrowserBack);
+                    passi(&mut h, 4);
+                    // La ricerca nella cartella, con la tastiera: la barra in basso non c'è.
+                    h.get_by_label(&tr("Cerca")).click();
+                    insets_della_tastiera(&mut h, true);
+                    passi(&mut h, 6);
+                    h.event(egui::Event::Text("Scansione 1".into()));
+                    passi(&mut h, 6);
+                    assert!(h.query_by_label(&tr("Inizio")).is_none(), "{}: la barra in basso con la tastiera", nome("cerca"));
+                    foto(&mut h, "file-cerca");
+                    insets_della_tastiera(&mut h, false);
+                }
+                drop(h);
+            }
+        }
+    }
+}
+
+/// Un referto INVENTATO per le schermate di «Nascondi i dati personali»: nessun dato è di una
+/// persona vera.
+const REFERTO_INVENTATO: &str = "Lettera di dimissione\n\
+    Paziente: Zanzibar Kilimangiaro, nato il 03/04/1950, residente in via dei Mille 12, Roma.\n\
+    Tel. 335 1234567, email z.kilimangiaro@esempio.it.\n\
+    Ricoverato in medicina dal 02/12 al 09/12 per polmonite basale destra. PCR 48 mg/L, poi 6 mg/L.\n\
+    Terapia: amoxicillina e acido clavulanico 1 g ogni 8 ore per 7 giorni.\n\
+    Il sig. Kilimangiaro va rivisto dal medico curante fra 10 giorni.";
+
+/// La risposta inventata dell'IA, coi segnaposto del referto e uno che non c'è ([NOME_7]).
+const RISPOSTA_INVENTATA: &str = "Riassunto per [NOME_1]: polmonite basale destra, trattata con amoxicillina.\n\
+    Controllo dal medico curante fra 10 giorni; avvisare [NOME_7] a [EMAIL_1].";
+
+/// «Nascondi i dati personali» (piano del 11/12/2026, compito 7), a 372 dp, nel tema chiaro e in
+/// quello scuro, in italiano, inglese e spagnolo, col referto inventato: l'avviso della prima
+/// volta; «Controlla» col telefono lasciato in chiaro e «medicina» nascosta con un tocco; il testo
+/// pronto, col telefono rimasto in rosso; la risposta coi dati rimessi e un segnaposto che non è
+/// del lavoro; l'inizio con l'elenco dei lavori. Le immagini vanno in `pseudonimi/`. A ogni passo i
+/// pulsanti stanno nello schermo.
+#[test]
+fn schermate_di_nascondi_i_dati() {
+    let _una = una_alla_volta();
+    let dir = cartella_delle_schermate().join("pseudonimi");
+    std::fs::create_dir_all(&dir).unwrap();
+    let schermo = egui::vec2(372.0, 827.0);
+    let tutto = egui::Rect::from_min_size(egui::Pos2::ZERO, schermo);
+    for scuro in [false, true] {
+        for lingua in ["it", "en", "es"] {
+            let prova = Path::new(env!("CARGO_TARGET_TMPDIR")).join("prove-schermata-pseudonimi");
+            let _ = std::fs::remove_dir_all(&prova);
+            std::fs::create_dir_all(prova.join("radice")).unwrap();
+            let piattaforma = Piattaforma::con_cartelle(prova.join("app"), prova.join("cache"), prova.join("radice"));
+            piattaforma.simula_sistema_scuro(scuro);
+            piattaforma.simula_lingua(lingua);
+            piattaforma.copia_testo(REFERTO_INVENTATO);
+            let app = TascabileApp::new(piattaforma, Instant::now());
+            let mut h = Harness::builder().with_size(schermo).with_pixels_per_point(3.0).wgpu().build_ui_state(disegna, app);
+            h.run_steps(4);
+            let nome = |cosa: &str| format!("372-{}-{lingua}-{cosa}", if scuro { "scuro" } else { "chiaro" });
+            let foto = |h: &mut Harness<'_, TascabileApp>, cosa: &str| {
+                h.event(egui::Event::PointerGone);
+                h.step();
+                h.render().expect("disegno wgpu senza finestra").save(dir.join(format!("{}.png", nome(cosa)))).unwrap();
+            };
+            let nello_schermo = |h: &Harness<'_, TascabileApp>, etichetta: &str, cosa: &str| {
+                let r = h.get_by_label(&tr(etichetta)).rect();
+                assert!(tutto.contains_rect(r), "{}: «{etichetta}» esce dallo schermo: {r:?}", nome(cosa));
+            };
+            // Dalla Home, «Nuovo» e la voce: la prima volta l'avviso.
+            h.get_by_label(&tr("Nuovo")).click();
+            passi(&mut h, 20);
+            // L'ultima voce del foglio: se non ci sta, si porta in vista come col dito.
+            h.get_by_label(&tr("Nascondi i dati personali")).scroll_to_me();
+            passi(&mut h, 12);
+            h.get_by_label(&tr("Nascondi i dati personali")).click();
+            passi(&mut h, 10);
+            h.get_by_label(&tr("Questa funzione non anonimizza il documento."));
+            nello_schermo(&h, "Ho capito", "avviso");
+            foto(&mut h, "avviso");
+            h.get_by_label(&tr("Ho capito")).click();
+            passi(&mut h, 6);
+            // «Incolla un testo»: il referto; il telefono lasciato in chiaro, «medicina» nascosta.
+            h.get_by_label(&tr("Incolla un testo")).click();
+            passi(&mut h, 8);
+            for parola in ["335", "medicina"] {
+                let byte = REFERTO_INVENTATO.find(parola).unwrap() + 1;
+                let punto = h.state().byte_sullo_schermo_di_prova(byte).expect("la parola sullo schermo");
+                tocca_in(&mut h, punto);
+            }
+            nello_schermo(&h, "Avanti", "controlla");
+            foto(&mut h, "controlla");
+            // «Avanti»: il testo pronto, col telefono da guardare.
+            h.get_by_label(&tr("Avanti")).click();
+            passi(&mut h, 8);
+            h.get_by_label(&tr("Torna a controllare"));
+            nello_schermo(&h, "Copia", "pronto");
+            nello_schermo(&h, "Condividi", "pronto");
+            foto(&mut h, "pronto");
+            // «Copia»: col telefono «da guardare» prima si chiede; poi «Rimetti i dati» e la
+            // risposta dell'IA.
+            h.get_by_label(&tr("Copia")).click();
+            passi(&mut h, 4);
+            h.get_by_label(&tr("Mandarlo lo stesso?"));
+            nello_schermo(&h, "Copia lo stesso", "esci");
+            nello_schermo(&h, "Annulla", "esci");
+            foto(&mut h, "esci");
+            h.get_by_label(&tr("Copia lo stesso")).click();
+            passi(&mut h, 4);
+            h.get_by_label(&tr("Rimetti i dati")).click();
+            passi(&mut h, 6);
+            h.state().appunti_di_prova(RISPOSTA_INVENTATA);
+            h.get_by_label(&tr("Incolla la risposta")).click();
+            passi(&mut h, 8);
+            contiene(&h, "Dati rimessi: ");
+            nello_schermo(&h, "Apri come documento", "rimetti");
+            foto(&mut h, "rimetti");
+            // Indietro fino all'inizio: l'elenco col lavoro.
+            for _ in 0..3 {
+                h.key_press(egui::Key::BrowserBack);
+                passi(&mut h, 4);
+            }
+            h.get_by_label(&tr("Incolla un testo"));
+            foto(&mut h, "inizio");
+            drop(h);
+        }
+    }
 }

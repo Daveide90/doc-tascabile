@@ -25,6 +25,7 @@ pub const TETTI: tascabile_files::archivio::Tetti = tascabile_files::archivio::T
     totale_testo: 128 * MB,
     totale: 256 * MB,
     elementi: 2_000_000,
+    attributi: 4_000_000,
 };
 
 /// I modi in cui un foglio non si apre. Nella diagnosi va `diagnosi()`, sullo schermo

@@ -64,6 +64,19 @@ const NIENTE: u8 = 0;
 const CHIESTO: u8 = 1;
 const FUORI: u8 = 2;
 
+/// Un `String[]` di Java con queste stringhe. Ogni stringa, messa nell'array, lascia il suo
+/// riferimento locale: con migliaia di file la tabella dei riferimenti locali di JNI si
+/// riempirebbe.
+fn array_di_stringhe<'local>(env: &mut jni::Env<'local>, stringhe: &[String]) -> jni::errors::Result<jni::objects::JObjectArray<'local>> {
+    let array = env.new_object_array(stringhe.len() as i32, jni_str!("java/lang/String"), JObject::null())?;
+    for (i, s) in stringhe.iter().enumerate() {
+        let js = env.new_string(s)?;
+        array.set_element(env, i, &js)?;
+        env.delete_local_ref(js);
+    }
+    Ok(array)
+}
+
 /// Percorso assoluto di un `java.io.File`.
 fn percorso_assoluto(env: &mut jni::Env<'_>, file: &JObject<'_>) -> jni::errors::Result<PathBuf> {
     if file.is_null() {
@@ -399,15 +412,58 @@ impl Piattaforma {
             return;
         }
         diagnosi(righe::condividi_file(percorso, mime));
-        let (percorso, mime, titolo) = (percorso.to_string_lossy().into_owned(), mime.to_owned(), titolo.to_owned());
-        self.on_activity(move |env, activity| {
-            let (p, m, t) = (env.new_string(&percorso)?, env.new_string(&mime)?, env.new_string(&titolo)?);
+        let (file, mime, titolo) = (percorso.to_string_lossy().into_owned(), mime.to_owned(), titolo.to_owned());
+        self.on_activity_col_condiviso(percorso, move |env, activity| {
+            let (p, m, t) = (env.new_string(&file)?, env.new_string(&mime)?, env.new_string(&titolo)?);
             env.call_method(
                 activity,
                 jni_str!("tascabileCondividiFile"),
                 jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
                 &[JValue::Object(&p), JValue::Object(&m), JValue::Object(&t)],
             )?;
+            Ok(())
+        });
+    }
+
+    /// Più file di `cartella_cache()/condivisi/` insieme al foglio di sistema
+    /// (`MainActivity.tascabileCondividiTanti`, `ACTION_SEND_MULTIPLE`): li prepara
+    /// [`crate::prepara_tanti_condivisi`]. Nella diagnosi quanti e quanti byte, mai i nomi. Se uno
+    /// sta fuori da lì non parte niente, come sul PC; se la chiamata a Java non riesce i file
+    /// preparati si tolgono subito.
+    pub fn condividi_tanti(&self, percorsi: &[PathBuf], titolo: &str) {
+        let cache = self.cartella_cache();
+        if percorsi.is_empty() || percorsi.iter().any(|p| !righe::dentro_condivisi(&cache, p)) {
+            diagnosi(righe::CONDIVIDI_FUORI);
+            return;
+        }
+        diagnosi(righe::condividi_tanti(percorsi));
+        let (file, titolo): (Vec<String>, String) = (percorsi.iter().map(|p| p.to_string_lossy().into_owned()).collect(), titolo.to_owned());
+        self.on_activity_coi_condivisi(percorsi, move |env, activity| {
+            let elenco = array_di_stringhe(env, &file)?;
+            let t = env.new_string(&titolo)?;
+            env.call_method(
+                activity,
+                jni_str!("tascabileCondividiTanti"),
+                jni_sig!("([Ljava/lang/String;Ljava/lang/String;)V"),
+                &[JValue::Object(&elenco), JValue::Object(&t)],
+            )?;
+            Ok(())
+        });
+    }
+
+    /// I file toccati da un lavoro (nuovi, spostati, eliminati) all'indice di Android
+    /// (`MainActivity.tascabileSegnala`, `MediaScannerConnection.scanFile` su un thread suo), così
+    /// le altre app li trovano, o non trovano più quelli che non ci sono (piano del gestore dei
+    /// file, regola 4). Nella diagnosi quanti, mai quali. Un elenco vuoto non chiama Java.
+    pub fn segnala_ad_android(&self, percorsi: &[PathBuf]) {
+        if percorsi.is_empty() {
+            return;
+        }
+        diagnosi(righe::segnala(percorsi.len()));
+        let file: Vec<String> = percorsi.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        self.on_activity(move |env, activity| {
+            let elenco = array_di_stringhe(env, &file)?;
+            env.call_method(activity, jni_str!("tascabileSegnala"), jni_sig!("([Ljava/lang/String;)V"), &[JValue::Object(&elenco)])?;
             Ok(())
         });
     }
@@ -422,9 +478,9 @@ impl Piattaforma {
             return;
         }
         diagnosi(righe::stampa(percorso));
-        let (percorso, nome) = (percorso.to_string_lossy().into_owned(), nome.to_owned());
-        self.on_activity(move |env, activity| {
-            let (p, n) = (env.new_string(&percorso)?, env.new_string(&nome)?);
+        let (file, nome) = (percorso.to_string_lossy().into_owned(), nome.to_owned());
+        self.on_activity_col_condiviso(percorso, move |env, activity| {
+            let (p, n) = (env.new_string(&file)?, env.new_string(&nome)?);
             env.call_method(
                 activity,
                 jni_str!("tascabileStampa"),
@@ -440,12 +496,14 @@ impl Piattaforma {
     /// la pagina la apre un'altra app (la rete di Tascabile serve solo al timestamp). Solo pagine
     /// web e mail; nella diagnosi il genere, mai l'indirizzo.
     pub fn apri_indirizzo(&self, indirizzo: &str) {
-        let Some(genere) = crate::genere_indirizzo(indirizzo) else {
+        // L'indirizzo che va al browser è quello letto con le sue regole, senza un nome utente
+        // davanti al sito (audit del 27/11, C1): lo stesso di cui il dialogo ha mostrato il sito.
+        let Some(link) = crate::link_esterno(indirizzo) else {
             diagnosi("link esterno: indirizzo che non si apre");
             return;
         };
-        diagnosi(format!("link esterno: {genere} aperta fuori dall'app"));
-        let indirizzo = indirizzo.trim().to_owned();
+        diagnosi(format!("link esterno: {} aperta fuori dall'app", link.genere));
+        let indirizzo = link.indirizzo;
         self.on_activity(move |env, activity| {
             let s = env.new_string(&indirizzo)?;
             env.call_method(activity, jni_str!("tascabileApriIndirizzo"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&s)])?;
@@ -920,6 +978,43 @@ impl Piattaforma {
             let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
             f(env, &activity)
         })
+    }
+
+    /// Come `on_activity`, per una chiamata che consegna a Java un file preparato in
+    /// `cartella_cache()/condivisi/` (condivisione, stampa): se la chiamata non riesce il file
+    /// non serve più a nessuno e si toglie subito, con la sua sottocartella (controllo di Neon
+    /// del 9/12 sulla 0.10.2: restava nella cache fino alla condivisione dopo o all'avvio dopo).
+    fn on_activity_col_condiviso<F>(&self, percorso: &Path, f: F)
+    where
+        F: for<'a, 'b> FnOnce(&mut jni::Env<'a>, &JObject<'b>) -> jni::errors::Result<()> + Send + 'static,
+    {
+        let (cache, file) = (self.cartella_cache(), percorso.to_path_buf());
+        self.on_activity(move |env, activity| {
+            let esito = f(env, activity);
+            if esito.is_err() {
+                crate::togli_il_condiviso(&cache, &file);
+            }
+            esito
+        });
+    }
+
+    /// Come `on_activity_col_condiviso`, per più file preparati insieme in
+    /// `cartella_cache()/condivisi/`: se la chiamata a Java non riesce si tolgono tutti, e con
+    /// l'ultimo la loro sottocartella.
+    fn on_activity_coi_condivisi<F>(&self, percorsi: &[PathBuf], f: F)
+    where
+        F: for<'a, 'b> FnOnce(&mut jni::Env<'a>, &JObject<'b>) -> jni::errors::Result<()> + Send + 'static,
+    {
+        let (cache, file) = (self.cartella_cache(), percorsi.to_vec());
+        self.on_activity(move |env, activity| {
+            let esito = f(env, activity);
+            if esito.is_err() {
+                for p in &file {
+                    crate::togli_il_condiviso(&cache, p);
+                }
+            }
+            esito
+        });
     }
 
     /// Esegue `f` più tardi sul thread principale Java, senza aspettare.

@@ -439,6 +439,87 @@ impl<'a> BarraScorrevole<'a> {
     }
 }
 
+/// La pillola dietro l'icona della voce scelta nella barra in basso: larghezza e altezza (come la
+/// barra di navigazione di Material 3, un po' più bassa).
+const PILLOLA_IN_BASSO: Vec2 = vec2(56.0, 30.0);
+/// Dal filo in cima alla barra in basso alla pillola, e dalla pillola al nome.
+const SOPRA_LA_PILLOLA: f32 = 7.0;
+const SOTTO_LA_PILLOLA: f32 = 3.0;
+
+/// La barra in basso della Home (piano del gestore dei file, compito 12): le sezioni dell'app
+/// («Inizio» e «File»), una accanto all'altra su tutta la larghezza, ognuna con l'icona e il nome
+/// sotto; ogni voce è un bersaglio alto quanto la barra. Quella scelta ha l'icona piena e blu in
+/// una pillola blu tenue e il nome in inchiostro; le altre l'icona vuota e il nome in grigio. Sta
+/// sul foglio, con un filo sopra che la stacca dalla pagina. Per l'accessibilità ogni voce è un
+/// interruttore, acceso se è la sezione sullo schermo.
+#[derive(Debug, Clone, Default)]
+pub struct BarraInBasso<'a> {
+    voci: Vec<(&'a str, &'a str)>,
+    scelta: usize,
+}
+
+impl<'a> BarraInBasso<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Una sezione con la sua icona e il suo nome, tradotto nella lingua dell'app (anche per
+    /// l'accessibilità).
+    pub fn voce(mut self, icona: &'a str, nome: &'a str) -> Self {
+        self.voci.push((icona, crate::lingua::t(nome)));
+        self
+    }
+
+    /// La sezione sullo schermo, dall'ordine delle voci.
+    pub fn scelta(mut self, voce: usize) -> Self {
+        self.scelta = voce;
+        self
+    }
+
+    /// Il posto della barra in fondo a `zona` (la zona libera da barre di sistema e tastiera),
+    /// larga tutta la zona e alta [`tema::BARRA_IN_BASSO`].
+    pub fn posto(zona: Rect) -> Rect {
+        Rect::from_min_max(pos2(zona.left(), zona.bottom() - tema::BARRA_IN_BASSO), zona.right_bottom())
+    }
+
+    /// Disegna la barra in `rect` e dice quale voce è stata toccata, anche se è quella già scelta:
+    /// chi usa la barra decide che cosa fare.
+    pub fn mostra(self, ui: &mut Ui, rect: Rect) -> Option<usize> {
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("barra in basso"));
+        ui.painter().rect_filled(rect, 0.0, tema::foglio());
+        ui.painter().rect_filled(Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.top() + 1.0)), 0.0, tema::filo());
+        let ctx = ui.ctx().clone();
+        let largo = rect.width() / self.voci.len().max(1) as f32;
+        let mut toccata = None;
+        for (i, (icona, nome)) in self.voci.into_iter().enumerate() {
+            let posto = Rect::from_min_size(pos2(rect.left() + i as f32 * largo, rect.top()), vec2(largo, rect.height()));
+            let r = ui.allocate_rect(posto, Sense::click());
+            let scelta = self.scelta == i;
+            info(&r, true, Some(scelta), nome);
+            let pillola = Rect::from_min_size(
+                pos2(posto.center().x - PILLOLA_IN_BASSO.x / 2.0, posto.top() + SOPRA_LA_PILLOLA),
+                PILLOLA_IN_BASSO.min(vec2(largo, PILLOLA_IN_BASSO.y)),
+            );
+            let raggio = (PILLOLA_IN_BASSO.y / 2.0) as u8;
+            if scelta {
+                ui.painter().rect_filled(pillola, raggio, tema::blu_tenue());
+            } else if r.is_pointer_button_down_on() {
+                ui.painter().rect_filled(pillola, raggio, tema::premuto());
+            }
+            let (carattere, colore_icona, colore_nome) =
+                if scelta { (Carattere::IconaPiena, tema::blu(), tema::inchiostro()) } else { (Carattere::Icona, tema::matita(), tema::matita()) };
+            let g_icona = ui.painter().layout_no_wrap(icona.to_owned(), carattere.font(&ctx, 22.0), colore_icona);
+            ui.painter().galley(pillola.center() - g_icona.size() / 2.0, g_icona, Color32::PLACEHOLDER);
+            let g_nome = testo_tagliato(&ui, nome, Carattere::Grassetto.font(&ctx, 12.0), colore_nome, largo - 8.0);
+            ui.painter().galley(pos2(posto.center().x - g_nome.size().x / 2.0, pillola.bottom() + SOTTO_LA_PILLOLA), g_nome, Color32::PLACEHOLDER);
+            if r.clicked() {
+                toccata = Some(i);
+            }
+        }
+        toccata
+    }
+}
+
 /// Quanto sta la barra del contesto sopra la selezione.
 const SOPRA: f32 = 20.0;
 /// Quanto sta sotto, quando sopra non c'è posto: oltre le gocce delle maniglie.
@@ -651,7 +732,9 @@ mod test {
 
     use super::*;
     use crate::icone;
-    use crate::prova::{SCHERMO, banco, colore_del_testo, famiglia_del_testo, forme, rettangolo_del_testo, riempiti, tocco};
+    use crate::prova::{
+        SCHERMO, banco, colore_del_testo, contrasto, famiglia_del_testo, forme, rettangolo_del_testo, riempiti, righe_del_testo, tocco,
+    };
     use crate::pulsanti::{Peso, Pulsante};
 
     fn barra_del_documento(titolo: &'static str) -> BarraAlta<'static> {
@@ -1137,5 +1220,115 @@ mod test {
         // Fuori dalla barra il tocco va alla pagina.
         tocco(&mut h, egui::pos2(200.0, 700.0));
         assert_eq!((h.state().scelte.clone(), h.state().pagina), (vec![1], 1));
+    }
+
+    /// La barra in basso della Home coi nomi dell'app: «Inizio» e «File».
+    fn barra_in_basso(scelta: usize) -> BarraInBasso<'static> {
+        BarraInBasso::new().voce(icone::HOME, "Inizio").voce(icone::FOLDER, "File").scelta(scelta)
+    }
+
+    /// Piano del gestore dei file, compito 12: la barra in basso sta in fondo alla zona, larga
+    /// tutta la zona e alta 64 dp, sul foglio con un filo sopra; le due voci si dividono la
+    /// larghezza, ognuna un bersaglio da dito con l'icona e il nome sotto. Quella scelta ha l'icona
+    /// piena e blu in una pillola blu tenue e il nome in inchiostro, ed è un interruttore acceso;
+    /// l'altra ha l'icona vuota e il nome in grigio.
+    #[test]
+    fn la_barra_in_basso_ha_due_voci_e_segna_quella_scelta() {
+        let zona = egui::Rect::from_min_size(egui::Pos2::ZERO, SCHERMO);
+        let posto = BarraInBasso::posto(zona);
+        assert_eq!(posto, egui::Rect::from_min_max(egui::pos2(0.0, SCHERMO.y - tema::BARRA_IN_BASSO), egui::pos2(SCHERMO.x, SCHERMO.y)));
+        let h = banco(move |ui, _: &mut ()| _ = barra_in_basso(1).mostra(ui, posto), ());
+        assert!(riempiti(&h, tema::foglio()).contains(&posto), "manca il fondo della barra");
+        let filo = egui::Rect::from_min_max(posto.left_top(), egui::pos2(posto.right(), posto.top() + 1.0));
+        assert!(riempiti(&h, tema::filo()).contains(&filo), "manca il filo sopra la barra");
+        let (inizio, file) = (h.get_by_label("Inizio"), h.get_by_label("File"));
+        let (r_inizio, r_file) = (inizio.rect(), file.rect());
+        for r in [r_inizio, r_file] {
+            assert!((r.width() - SCHERMO.x / 2.0).abs() < 0.5 && r.height() >= tema::PULSANTE && posto.contains_rect(r), "{r:?}");
+        }
+        assert!(r_inizio.right() <= r_file.left() + 0.5, "{r_inizio:?} {r_file:?}");
+        assert_eq!(file.accesskit_node().toggled(), Some(Toggled::True));
+        assert_eq!(inizio.accesskit_node().toggled(), Some(Toggled::False));
+        // La pillola della voce scelta, con dentro la sua icona piena e blu.
+        let pillole = riempiti(&h, tema::blu_tenue());
+        assert_eq!(pillole.len(), 1, "{pillole:?}");
+        let icona = rettangolo_del_testo(&h, icone::FOLDER).unwrap();
+        assert!(pillole[0].contains_rect(icona) && (pillole[0].center().x - r_file.center().x).abs() < 0.5, "{pillole:?} {icona:?}");
+        assert_eq!(
+            (colore_del_testo(&h, icone::FOLDER), famiglia_del_testo(&h, icone::FOLDER)),
+            (Some(tema::blu()), Some(Carattere::IconaPiena.famiglia()))
+        );
+        assert_eq!(
+            (colore_del_testo(&h, icone::HOME), famiglia_del_testo(&h, icone::HOME)),
+            (Some(tema::matita()), Some(Carattere::Icona.famiglia()))
+        );
+        // I nomi sotto le icone, in grassetto: quello scelto in inchiostro, l'altro in grigio.
+        assert_eq!((colore_del_testo(&h, "File"), colore_del_testo(&h, "Inizio")), (Some(tema::inchiostro()), Some(tema::matita())));
+        assert_eq!(famiglia_del_testo(&h, "File"), Some(Carattere::Grassetto.famiglia()));
+        let nome = rettangolo_del_testo(&h, "File").unwrap();
+        assert!(nome.top() >= pillole[0].bottom() && posto.contains_rect(nome), "{nome:?}");
+    }
+
+    /// Un tocco su una voce la dice, anche se è già quella scelta: chi usa la barra decide.
+    #[test]
+    fn un_tocco_cambia_sezione() {
+        let zona = egui::Rect::from_min_size(egui::Pos2::ZERO, SCHERMO);
+        let posto = BarraInBasso::posto(zona);
+        let mut h = banco(move |ui, scelte: &mut Vec<usize>| scelte.extend(barra_in_basso(0).mostra(ui, posto)), Vec::new());
+        h.get_by_label("File").click();
+        h.run_steps(2);
+        assert_eq!(h.state(), &vec![1]);
+        h.get_by_label("Inizio").click();
+        h.run_steps(2);
+        assert_eq!(h.state(), &vec![1, 0]);
+        // Tutta la metà della barra è il bersaglio, anche vicino al bordo dello schermo.
+        tocco(&mut h, egui::pos2(SCHERMO.x - 4.0, posto.bottom() - 4.0));
+        assert_eq!(h.state(), &vec![1, 0, 1]);
+    }
+
+    /// Sul telefono da 372 dp, in italiano, inglese e spagnolo, i due nomi stanno interi nella
+    /// loro metà della barra, su una riga, sotto la loro icona.
+    #[test]
+    fn sta_a_372_dp_in_tre_lingue() {
+        let zona = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(372.0, 827.0));
+        let posto = BarraInBasso::posto(zona);
+        for l in crate::Lingua::TUTTE {
+            crate::lingua::imposta(l);
+            let h = banco(move |ui, _: &mut ()| _ = barra_in_basso(0).mostra(ui, posto), ());
+            for (nome, icona) in [("Inizio", icone::HOME), ("File", icone::FOLDER)] {
+                assert!(crate::lingua::tradotto(nome), "«{nome}» senza traduzione");
+                let tradotto = crate::t(nome);
+                let voce = h.get_by_label(tradotto).rect();
+                let testo = rettangolo_del_testo(&h, tradotto).unwrap_or_else(|| panic!("{l:?}: «{tradotto}» non disegnato"));
+                assert_eq!(righe_del_testo(&h, tradotto), Some((1, false)), "{l:?}: «{tradotto}» tagliato o su più righe");
+                assert!(voce.contains_rect(testo) && zona.contains_rect(voce), "{l:?}: «{tradotto}» {testo:?} fuori da {voce:?}");
+                let segno = rettangolo_del_testo(&h, icona).unwrap();
+                assert!(segno.bottom() <= testo.top() && voce.contains_rect(segno), "{l:?}: l'icona di «{tradotto}» {segno:?} {testo:?}");
+            }
+        }
+        crate::lingua::imposta(crate::Lingua::Italiano);
+    }
+
+    /// Nel tema chiaro e in quello scuro la barra si legge: i nomi sul foglio almeno a 4,5:1, le
+    /// icone almeno a 3:1 sul loro fondo (criteri 1.4.3 e 1.4.11 delle WCAG 2.x), con la stessa
+    /// misura del contrasto della prova delle tavolozze.
+    #[test]
+    fn la_barra_in_basso_si_legge_nei_due_temi() {
+        let zona = egui::Rect::from_min_size(egui::Pos2::ZERO, SCHERMO);
+        let posto = BarraInBasso::posto(zona);
+        for scuro in [false, true] {
+            tema::imposta_scuro(scuro);
+            let h = banco(move |ui, _: &mut ()| _ = barra_in_basso(0).mostra(ui, posto), ());
+            let fondo = tema::foglio();
+            assert!(riempiti(&h, fondo).contains(&posto), "tema scuro {scuro}: il fondo non è il foglio");
+            for (testo, fondo, soglia) in
+                [("Inizio", fondo, 4.5), ("File", fondo, 4.5), (icone::HOME, tema::blu_tenue(), 3.0), (icone::FOLDER, fondo, 3.0)]
+            {
+                let colore = colore_del_testo(&h, testo).unwrap_or_else(|| panic!("«{testo}» non disegnato"));
+                let c = contrasto(colore, fondo);
+                assert!(c >= soglia, "tema scuro {scuro}: «{testo}» {c:.2}:1, sotto {soglia}:1");
+            }
+        }
+        tema::imposta_scuro(false);
     }
 }

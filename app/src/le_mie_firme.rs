@@ -11,6 +11,7 @@ use tascabile_touch::tema::{self, Carattere};
 use tascabile_touch::{Dialogo, FoglioDalFondo, Peso, Pulsante, PulsanteIcona, RispostaDialogo, icone};
 
 use crate::TascabileApp;
+use crate::blocco::PerCosa;
 use crate::pdf_firma::{LE_MIE_FIRME, disegna_firma};
 
 /// «Elimina» davanti al nome della firma, per l'accessibilità e le prove: «Elimina Firma 2».
@@ -52,6 +53,12 @@ impl StatoLeMieFirme {
         }
         self.foglio.indietro()
     }
+
+    /// Chiude il foglio e la sua conferma: col blocco dell'app.
+    pub(crate) fn chiudi(&mut self) {
+        self.conferma = None;
+        self.foglio.chiudi();
+    }
 }
 
 /// Che cosa si è toccato nel foglio.
@@ -61,7 +68,25 @@ enum Tocco {
 }
 
 impl TascabileApp {
-    /// Apre «Le mie firme».
+    /// «Le mie firme» toccato: con «Impronta per la firma» accesa, prima l'impronta (audit del
+    /// 27/11, A4: lì le firme salvate si vedono e si eliminano, e prima bastava avere in mano il
+    /// telefono sbloccato).
+    pub(crate) fn apri_le_mie_firme_con_l_impronta(&mut self) {
+        if self.impostazioni.impronta_firma {
+            self.con_l_impronta(PerCosa::LeMieFirme);
+        } else {
+            self.apri_le_mie_firme();
+        }
+    }
+
+    /// Il disegno delle firme salvate si può mostrare nel foglio della firma: «Impronta per la
+    /// firma» è spenta, oppure un'impronta chiesta per la firma è riuscita da poco. Altrimenti le
+    /// righe ci sono, senza il disegno: per posarne una l'impronta si chiede comunque.
+    pub(crate) fn firme_in_chiaro(&self) -> bool {
+        !self.impostazioni.impronta_firma || self.blocco.recente(tascabile_platform::dall_accensione())
+    }
+
+    /// Apre «Le mie firme», dopo l'impronta se serve (`apri_le_mie_firme_con_l_impronta`).
     pub(crate) fn apri_le_mie_firme(&mut self) {
         let n = self.firme().voci().len();
         diagnosi(format!("firma: le mie firme aperte, {n} salvate"));

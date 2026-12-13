@@ -21,7 +21,7 @@ mod pulsanti;
 mod strumenti;
 pub mod tema;
 
-pub use barre::{BarraAlta, BarraContesto, BarraFlottante, BarraScorrevole, BarraVoci, RispostaBarraAlta};
+pub use barre::{BarraAlta, BarraContesto, BarraFlottante, BarraInBasso, BarraScorrevole, BarraVoci, RispostaBarraAlta};
 pub use campo::{CampoTesto, MOSTRA, NASCONDI, PUNTO_SEGRETO, Ricevuto, RispostaRicerca, RispostaSegreto, StatoCampo};
 pub use controlli::{
     Campione, GrigliaTabella, GruppoSegmentato, Passo, Tavolozza, Tinta, Verso, etichetta_sezione, fila_scorrevole, misura_tabella, titoletto,

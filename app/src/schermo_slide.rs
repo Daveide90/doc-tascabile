@@ -103,6 +103,13 @@ pub(crate) struct AperturaSlide {
     chiave: Option<String>,
 }
 
+impl AperturaSlide {
+    /// Il file (o l'URI) della presentazione che si sta aprendo.
+    pub(crate) fn chiave(&self) -> Option<&str> {
+        self.chiave.as_deref()
+    }
+}
+
 /// La presentazione delle Slide.
 pub(crate) struct SlideAperte {
     presentazione: Presentazione,
@@ -118,7 +125,7 @@ pub(crate) struct SlideAperte {
     /// Lo schermo esterno della presentazione visto nell'ultimo frame, per dirlo quando cambia.
     esterno: Option<(u32, u32)>,
     /// Il file da cui è aperta (percorso o URI), per Condividi.
-    chiave: Option<String>,
+    pub(crate) chiave: Option<String>,
     menu: bool,
     /// Il PDF delle slide che si prepara sul suo thread.
     esportazione: Option<Esportazione>,
@@ -262,8 +269,9 @@ impl TascabileApp {
                     }),
                     None => diagnosi("recenti: percorso che non è UTF-8, non ricordato"),
                 }
-                // Un .ppsx è salvato per presentare: parte già presentato, dall'inizio.
-                if ppsx {
+                // Un .ppsx è salvato per presentare: parte già presentato, dall'inizio. Non con
+                // l'app bloccata (audit del 27/11, A3): si apre da leggere, dietro il blocco.
+                if ppsx && !self.blocco.bloccata {
                     self.presenta(true);
                 }
             }
@@ -539,7 +547,7 @@ impl TascabileApp {
             let esito = salva::byte_in_condivisi(&format!("{base}.pdf"), &byte, &self.piattaforma.cartella_cache());
             crate::scrivi_esito("stampa slide", "pdf", &esito);
             match esito {
-                Ok(r) => self.piattaforma.stampa(&r.percorso, &base),
+                Ok(r) => self.manda_fuori(crate::blocco::Uscita::Stampa { percorso: r.percorso, nome: base }),
                 Err(errore) => {
                     let testo = tascabile_touch::tf!("Non riesco a preparare la stampa: {}", errore);
                     self.errore = Some(Errore { titolo: crate::NON_STAMPATO, testo });

@@ -509,4 +509,29 @@ mod test {
         assert_eq!(f.compressione(Livello::Media).err(), Some("firma digitale"));
         assert_eq!(Livello::Forte.nome(), "Forte");
     }
+    /// Audit del 27/11, E1: la copia definitiva e la copia compressa di un PDF che si apre con una
+    /// password chiedono la stessa password. L'audit temeva che uscissero in chiaro; provato
+    /// l'11/12/2026, il motore la cifratura la tiene. Questa prova lo fissa: se un aggiornamento
+    /// del motore la togliesse, i documenti protetti finirebbero leggibili in Documents/Tascabile.
+    #[test]
+    fn audit_e1_le_copie_di_un_pdf_con_password_restano_protette() {
+        let chiede_la_password = |byte: &[u8]| {
+            Pdf::apri(byte.to_vec(), None).err().is_some_and(|e| e.chiede_password()) && Pdf::apri(byte.to_vec(), Some("Segreta1")).is_ok()
+        };
+        // La copia definitiva.
+        let pdf = Pdf::apri(crate::prova::cifrato("Segreta1"), Some("Segreta1")).unwrap();
+        assert!(chiede_la_password(&pdf.appiattita().unwrap()), "la copia definitiva si apre senza la password");
+        // La copia compressa, di un PDF con una foto (qualcosa da comprimere c'è).
+        let mut con_foto = Pdf::apri(crate::prova::pdf_con_foto(), None).unwrap();
+        con_foto.sessione.apply(con_foto.id, Edit::Protect(Protection { open_password: Some("Segreta1".into()), ..Default::default() })).unwrap();
+        let cifrato = con_foto.sessione.save_full_bytes(con_foto.id).unwrap();
+        assert!(chiede_la_password(&cifrato));
+        let pdf = Pdf::apri(cifrato.to_vec(), Some("Segreta1")).unwrap();
+        for livello in Livello::TUTTI {
+            let compresso = pdf.compressione(livello).unwrap().esegui(&|_, _| true).unwrap();
+            assert!(chiede_la_password(&compresso), "la copia compressa ({}) si apre senza la password", livello.nome());
+        }
+        // E le pagine estratte, che il motore scrive in chiaro e `estrai` cifra di nuovo.
+        assert!(chiede_la_password(&pdf.estrai(&[0]).unwrap()));
+    }
 }

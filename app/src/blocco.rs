@@ -4,7 +4,8 @@
 //! protezioni. Spegnerle chiede l'impronta, altrimenti chi ha in mano il telefono sbloccato le
 //! spegnerebbe e poi userebbe la firma.
 
-use std::time::{Duration, SystemTime};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use eframe::egui::{self, RichText};
 use tascabile_platform::{EsitoImpronta, diagnosi};
@@ -24,6 +25,7 @@ const FIRMA_NON_RIUSCITA: &str = "L'impronta non è riuscita: la firma salvata n
 pub(crate) const BLOCCO_SENZA_BLOCCO: &str = "Per il blocco dell'app serve un blocco dello schermo del telefono: PIN, sequenza o impronta.";
 pub(crate) const BLOCCO_SPENTO: &str = "Il telefono non ha più un blocco dello schermo: il blocco dell'app si è spento.";
 const NON_CAMBIATA: &str = "L'impronta non è riuscita: la scelta non è cambiata.";
+pub(crate) const USCITA_BUTTATA: &str = "L'app si è bloccata prima di condividere o stampare: rifallo adesso.";
 
 /// Un'impronta riuscita vale per qualche minuto, per la firma e per le Impostazioni.
 pub(crate) const VALE_UN_IMPRONTA: Duration = Duration::from_secs(5 * 60);
@@ -39,6 +41,10 @@ pub(crate) enum PerCosa {
     AccendiBlocco,
     SpegniBlocco,
     SpegniImprontaFirma,
+    /// Spegnere la modalità riservata (audit del 27/11, A4): una protezione come le altre.
+    SpegniRiservata,
+    /// Aprire «Le mie firme», dove le firme salvate si vedono e si eliminano (audit del 27/11, A4).
+    LeMieFirme,
 }
 
 impl PerCosa {
@@ -50,6 +56,8 @@ impl PerCosa {
             PerCosa::AccendiBlocco => "accendere il blocco dell'app",
             PerCosa::SpegniBlocco => "spegnere il blocco dell'app",
             PerCosa::SpegniImprontaFirma => "spegnere l'impronta per la firma",
+            PerCosa::SpegniRiservata => "spegnere la modalità riservata",
+            PerCosa::LeMieFirme => "vedere le firme salvate",
         }
     }
 
@@ -58,9 +66,59 @@ impl PerCosa {
         match self {
             PerCosa::Firma(_) => ("Metti la firma salvata", "La tua impronta o il blocco del telefono, per usare la firma salvata in Tascabile."),
             PerCosa::Sblocca => ("Sblocca Tascabile", "La tua impronta o il blocco del telefono, per aprire Tascabile."),
-            PerCosa::AccendiBlocco | PerCosa::SpegniBlocco | PerCosa::SpegniImprontaFirma => {
+            PerCosa::AccendiBlocco | PerCosa::SpegniBlocco | PerCosa::SpegniImprontaFirma | PerCosa::SpegniRiservata => {
                 ("Sicurezza di Tascabile", "La tua impronta o il blocco del telefono, per cambiare questa protezione.")
             }
+            PerCosa::LeMieFirme => ("Le tue firme salvate", "La tua impronta o il blocco del telefono, per vedere le firme salvate in Tascabile."),
+        }
+    }
+}
+
+/// Una cosa che esce dall'app verso un'altra: un file al foglio di condivisione o alla stampa di
+/// sistema, o più file insieme al foglio di condivisione. I file stanno già in una sottocartella
+/// di `condivisi/`, preparati per uscire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Uscita {
+    Condividi {
+        percorso: PathBuf,
+        mime: String,
+        titolo: &'static str,
+    },
+    Stampa {
+        percorso: PathBuf,
+        nome: String,
+    },
+    /// Più file insieme (`ACTION_SEND_MULTIPLE`), copiati da `tascabile_platform::prepara_tanti_condivisi`
+    /// nella stessa sottocartella (piano del gestore dei file, compito 11).
+    CondividiTanti {
+        percorsi: Vec<PathBuf>,
+        titolo: &'static str,
+    },
+    /// Un testo al foglio di condivisione (`ACTION_SEND` con `EXTRA_TEXT`): quello coi segnaposto
+    /// di «Nascondi i dati personali». Nessun file da preparare.
+    Testo {
+        testo: crate::pseudonimi::TestoRiservato,
+        titolo: &'static str,
+    },
+}
+
+impl Uscita {
+    /// I file preparati per uscire: da togliere se l'uscita non parte.
+    fn percorsi(&self) -> &[PathBuf] {
+        match self {
+            Uscita::Condividi { percorso, .. } | Uscita::Stampa { percorso, .. } => std::slice::from_ref(percorso),
+            Uscita::CondividiTanti { percorsi, .. } => percorsi,
+            Uscita::Testo { .. } => &[],
+        }
+    }
+
+    /// Per la diagnosi.
+    fn nome(&self) -> &'static str {
+        match self {
+            Uscita::Condividi { .. } => "condivisione",
+            Uscita::Stampa { .. } => "stampa",
+            Uscita::CondividiTanti { .. } => "condivisione di più file",
+            Uscita::Testo { .. } => "condivisione di un testo",
         }
     }
 }
@@ -74,16 +132,24 @@ pub(crate) struct Blocco {
     da_chiedere: bool,
     /// La richiesta in corso: il suo numero, e per che cosa.
     pub(crate) in_corso: Option<(i32, PerCosa)>,
-    /// L'ultima impronta riuscita, all'ora del sistema: per il blocco al ritorno (un'impronta
-    /// fatta mentre si era fuori sblocca).
-    pub(crate) riuscita_alle: Option<SystemTime>,
-    /// La stessa, sull'orologio dall'accensione (sonno compreso, e non si sposta): per la grazia
-    /// di 5 minuti della firma.
+    /// L'ultima impronta riuscita, per qualsiasi cosa, sull'orologio dall'accensione (sonno
+    /// compreso, e l'ora del telefono non lo sposta): per il blocco al ritorno (un'impronta fatta
+    /// mentre si era fuori sblocca).
     pub(crate) riuscita_dall_accensione: Option<Duration>,
-    /// Da quando l'app è senza fuoco.
-    pub(crate) fuori_dal: Option<SystemTime>,
+    /// L'ultima impronta riuscita chiesta per posare la firma salvata, sullo stesso orologio:
+    /// solo lei apre la grazia di 5 minuti della firma (audit del 27/11, A2: prima la apriva
+    /// anche lo sblocco dell'app, e chi prendeva il telefono appena sbloccato firmava).
+    pub(crate) firma_dall_accensione: Option<Duration>,
+    /// Da quando l'app è senza fuoco, sull'orologio dall'accensione (audit del 27/11, A1: prima
+    /// l'ora di sistema, e rimettendola a mano subito dopo l'uscita il blocco non scattava).
+    pub(crate) fuori_dal: Option<Duration>,
     /// Perché l'app non si è sbloccata, sulla schermata del blocco.
     messaggio: Option<&'static str>,
+    /// Le uscite arrivate mentre l'app era senza fuoco, col blocco acceso: aspettano il ritorno
+    /// (audit del 27/11, A3).
+    trattenute: Vec<Uscita>,
+    /// Un'uscita non è partita perché l'app era bloccata: dopo lo sblocco lo si dice.
+    uscita_buttata: bool,
 }
 
 impl Blocco {
@@ -92,19 +158,22 @@ impl Blocco {
         Self { bloccata: acceso, da_chiedere: acceso, ..Self::default() }
     }
 
-    /// Un'impronta è riuscita da meno di `VALE_UN_IMPRONTA`, misurati sull'orologio
-    /// dall'accensione (`adesso`), che spostare l'ora del telefono non cambia (revisione del 3/11,
-    /// M4: prima l'ora di sistema, e portandola indietro la grazia si allungava).
-    fn recente(&self, adesso: Duration) -> bool {
-        self.riuscita_dall_accensione.and_then(|t| adesso.checked_sub(t)).is_some_and(|d| d < VALE_UN_IMPRONTA)
+    /// Un'impronta chiesta per la firma è riuscita da meno di `VALE_UN_IMPRONTA`, misurati
+    /// sull'orologio dall'accensione (`adesso`), che spostare l'ora del telefono non cambia
+    /// (revisione del 3/11, M4: prima l'ora di sistema, e portandola indietro la grazia si
+    /// allungava).
+    pub(crate) fn recente(&self, adesso: Duration) -> bool {
+        self.firma_dall_accensione.and_then(|t| adesso.checked_sub(t)).is_some_and(|d| d < VALE_UN_IMPRONTA)
     }
 
-    /// Al ritorno nell'app: si è stati fuori almeno `BLOCCO_DOPO` (o l'orologio è andato indietro),
-    /// e non per la finestra dell'impronta riuscita nel frattempo.
-    fn da_bloccare(&self, adesso: SystemTime) -> bool {
+    /// Al ritorno nell'app: si è stati fuori almeno `BLOCCO_DOPO`, e non per la finestra
+    /// dell'impronta riuscita nel frattempo. `adesso` sull'orologio dall'accensione, come
+    /// l'uscita: l'ora del telefono non conta. Un'uscita «nel futuro» non può succedere (quell'
+    /// orologio va solo avanti); se succedesse, si blocca.
+    fn da_bloccare(&self, adesso: Duration) -> bool {
         let Some(uscita) = self.fuori_dal else { return false };
-        let lunga = adesso.duration_since(uscita).map_or(true, |d| d >= BLOCCO_DOPO);
-        let sbloccata_dopo = self.riuscita_alle.is_some_and(|r| r >= uscita);
+        let lunga = adesso.checked_sub(uscita).is_none_or(|d| d >= BLOCCO_DOPO);
+        let sbloccata_dopo = self.riuscita_dall_accensione.is_some_and(|r| r >= uscita);
         lunga && !sbloccata_dopo
     }
 }
@@ -112,13 +181,15 @@ impl Blocco {
 impl TascabileApp {
     /// Fa `per` dopo l'impronta: subito se ne è riuscita una da poco (non per sbloccare l'app).
     pub(crate) fn con_l_impronta(&mut self, per: PerCosa) {
-        // La grazia vale solo per la firma: per spegnere una protezione l'impronta si chiede sempre.
-        if matches!(per, PerCosa::Firma(_)) && self.blocco.recente(tascabile_platform::dall_accensione()) {
+        // La grazia vale solo per la firma (posarla, e vedere quelle salvate): per spegnere una
+        // protezione l'impronta si chiede sempre.
+        if matches!(per, PerCosa::Firma(_) | PerCosa::LeMieFirme) && self.blocco.recente(tascabile_platform::dall_accensione()) {
             self.dopo_l_impronta(per);
             return;
         }
+        // La finestra è di Android, i testi sono nostri: nella lingua dell'app.
         let (titolo, spiegazione) = per.finestra();
-        let richiesta = self.piattaforma.chiedi_impronta(titolo, spiegazione);
+        let richiesta = self.piattaforma.chiedi_impronta(t(titolo), t(spiegazione));
         diagnosi(format!("impronta: chiesta per {}", per.nome()));
         self.blocco.in_corso = Some((richiesta, per));
     }
@@ -132,8 +203,11 @@ impl TascabileApp {
             self.blocco.in_corso = None;
             diagnosi(format!("impronta: {} per {}", esito.genere(), per.nome()));
             if esito == EsitoImpronta::Riuscita {
-                self.blocco.riuscita_alle = Some(SystemTime::now());
-                self.blocco.riuscita_dall_accensione = Some(tascabile_platform::dall_accensione());
+                let adesso = tascabile_platform::dall_accensione();
+                self.blocco.riuscita_dall_accensione = Some(adesso);
+                if matches!(per, PerCosa::Firma(_)) {
+                    self.blocco.firma_dall_accensione = Some(adesso);
+                }
                 self.dopo_l_impronta(per);
             } else {
                 self.senza_l_impronta(per, esito);
@@ -148,7 +222,7 @@ impl TascabileApp {
     /// Il fuoco perso (`perso`) o ritrovato: l'ora dell'uscita, e al ritorno dopo qualche minuto
     /// l'app si blocca.
     pub(crate) fn fuoco_e_blocco(&mut self, perso: bool, ritrovato: bool) {
-        let adesso = SystemTime::now();
+        let adesso = tascabile_platform::dall_accensione();
         if perso {
             self.blocco.fuori_dal = Some(adesso);
         }
@@ -157,7 +231,50 @@ impl TascabileApp {
                 self.blocca();
             }
             self.blocco.fuori_dal = None;
+            // Quello che aspettava il ritorno: l'app non si è bloccata, parte adesso.
+            if !self.blocco.bloccata {
+                for uscita in std::mem::take(&mut self.blocco.trattenute) {
+                    self.consegna(uscita);
+                }
+            }
         }
+    }
+
+    /// L'unico punto da cui un file esce dall'app verso un'altra, col foglio di condivisione o con
+    /// la stampa di sistema (audit del 27/11, A3). Il file può arrivare molto dopo il tocco che
+    /// l'ha chiesto: lo prepara un thread, e mentre l'app è fuori nessuno lo prende. Con l'app
+    /// bloccata non esce niente, e il file preparato si toglie. Col blocco acceso e l'app senza
+    /// fuoco aspetta il ritorno: lì si decide se l'app si blocca (e allora non esce) o no (e
+    /// allora parte). Prima il foglio di condivisione si apriva sopra la schermata del blocco.
+    pub(crate) fn manda_fuori(&mut self, uscita: Uscita) {
+        if self.blocco.bloccata {
+            self.butta(uscita);
+        } else if self.impostazioni.blocco && !self.aveva_il_fuoco {
+            diagnosi(format!("blocco: {} trattenuta fino al ritorno nell'app", uscita.nome()));
+            self.blocco.trattenute.push(uscita);
+        } else {
+            self.consegna(uscita);
+        }
+    }
+
+    fn consegna(&mut self, uscita: Uscita) {
+        match uscita {
+            Uscita::Condividi { percorso, mime, titolo } => self.piattaforma.condividi_file(&percorso, &mime, crate::t(titolo)),
+            Uscita::Stampa { percorso, nome } => self.piattaforma.stampa(&percorso, &nome),
+            Uscita::CondividiTanti { percorsi, titolo } => self.piattaforma.condividi_tanti(&percorsi, crate::t(titolo)),
+            Uscita::Testo { testo, titolo } => self.piattaforma.condividi_testo(testo.testo(), crate::t(titolo)),
+        }
+    }
+
+    /// Un'uscita che non parte: i file preparati in `condivisi/` si tolgono, con la loro
+    /// sottocartella (che è solo loro), e dopo lo sblocco si dice che va rifatta.
+    fn butta(&mut self, uscita: Uscita) {
+        diagnosi(format!("blocco: {} non partita, app bloccata", uscita.nome()));
+        let cache = self.piattaforma.cartella_cache();
+        for percorso in uscita.percorsi() {
+            tascabile_platform::togli_il_condiviso(&cache, percorso);
+        }
+        self.blocco.uscita_buttata = true;
     }
 
     /// Blocca l'app: si vede solo la schermata del blocco, la tastiera si chiude e i suoi tasti non
@@ -165,16 +282,42 @@ impl TascabileApp {
     pub(crate) fn blocca(&mut self) {
         self.blocco.bloccata = true;
         self.blocco.da_chiedere = true;
-        self.blocco.riuscita_alle = None;
         self.blocco.riuscita_dall_accensione = None;
+        self.blocco.firma_dall_accensione = None;
         self.blocco.in_corso = None;
         self.blocco.messaggio = None;
+        // Audit del 27/11, A3: quello che aspettava di uscire non esce, e la presentazione si
+        // chiude (sullo schermo esterno restava l'ultima slide).
+        for uscita in std::mem::take(&mut self.blocco.trattenute) {
+            self.butta(uscita);
+        }
+        self.esci_dalla_presentazione();
+        // Audit del 27/11, A4: l'elenco delle firme salvate non resta aperto dietro il blocco.
+        self.le_mie_firme.chiudi();
+        // «Nascondi i dati personali»: i suoi dialoghi non restano aperti dietro il blocco.
+        self.pseudonimi_al_blocco();
         self.conferma_scrittura_pdf(false);
+        // Audit del 27/11, A5: i campi segreti si svuotano mentre hanno ancora la tastiera, così
+        // anche lei riceve il campo vuoto: la password di un PDF protetto (il dialogo si chiude)
+        // e quella nuova di «Proteggi».
+        self.annulla_password();
+        // E quella di un archivio da estrarre (piano del gestore dei file, compito 17).
+        self.annulla_la_password_dell_archivio();
+        self.chiudi_campo_pagine();
         self.piattaforma.hide_keyboard();
         self.fuoco_al_documento();
         if let Some(e) = self.editor_mut() {
             e.ponte.chiudi();
         }
+        // Qualunque campo avesse la tastiera (anche una casella di un modulo, che può essere una
+        // password): alla tastiera uno stato vuoto, più nuovo di tutti quelli dati finora. Prima
+        // teneva l'ultimo testo scritto finché un altro campo non le dava il suo.
+        let versione = self.versioni.versione() + 1;
+        self.versioni.continua_dalla_versione(versione);
+        if let Some(e) = self.editor_mut() {
+            e.ponte.continua_dalla_versione(versione);
+        }
+        self.piattaforma.set_ime_state(String::new(), 0, 0, versione);
         diagnosi("blocco: app bloccata");
     }
 
@@ -186,10 +329,15 @@ impl TascabileApp {
                 self.blocco.bloccata = false;
                 self.blocco.messaggio = None;
                 diagnosi("blocco: app sbloccata");
+                if std::mem::take(&mut self.blocco.uscita_buttata) {
+                    self.avviso_breve.avvisa(USCITA_BUTTATA);
+                }
             }
             PerCosa::AccendiBlocco => self.scegli_blocco(true),
             PerCosa::SpegniBlocco => self.scegli_blocco(false),
             PerCosa::SpegniImprontaFirma => self.scegli_impronta_firma(false),
+            PerCosa::SpegniRiservata => self.scegli_riservata(false),
+            PerCosa::LeMieFirme => self.apri_le_mie_firme(),
         }
     }
 
@@ -219,9 +367,19 @@ impl TascabileApp {
             PerCosa::AccendiBlocco if senza_blocco => self.avviso_breve.avvisa(BLOCCO_SENZA_BLOCCO),
             PerCosa::SpegniBlocco if senza_blocco => self.scegli_blocco(false),
             PerCosa::SpegniImprontaFirma if senza_blocco => self.scegli_impronta_firma(false),
-            PerCosa::AccendiBlocco | PerCosa::SpegniBlocco | PerCosa::SpegniImprontaFirma => {
+            PerCosa::SpegniRiservata if senza_blocco => self.scegli_riservata(false),
+            PerCosa::AccendiBlocco | PerCosa::SpegniBlocco | PerCosa::SpegniImprontaFirma | PerCosa::SpegniRiservata => {
                 if errore {
                     self.avviso_breve.avvisa(NON_CAMBIATA);
+                }
+            }
+            // Come per posare la firma: senza un blocco dello schermo non c'è modo di sapere chi
+            // ha il telefono in mano, e le firme restano chiuse.
+            PerCosa::LeMieFirme => {
+                if senza_blocco {
+                    self.avviso_breve.avvisa(SENZA_BLOCCO_FIRMA);
+                } else if errore {
+                    self.avviso_breve.avvisa(NON_RIUSCITA);
                 }
             }
         }
@@ -239,6 +397,31 @@ impl TascabileApp {
             self.con_l_impronta(PerCosa::SpegniImprontaFirma);
         } else {
             self.scegli_impronta_firma(true);
+        }
+    }
+
+    /// L'interruttore della modalità riservata toccato: si accende subito, si spegne dopo
+    /// l'impronta (audit del 27/11, A4: prima chi aveva in mano il telefono sbloccato la spegneva
+    /// e registrava lo schermo).
+    pub(crate) fn tocca_riservata(&mut self) {
+        if self.impostazioni.riservata {
+            self.con_l_impronta(PerCosa::SpegniRiservata);
+        } else {
+            self.scegli_riservata(true);
+        }
+    }
+
+    fn scegli_riservata(&mut self, accesa: bool) {
+        match impostazioni::scrivi_riservata(&self.piattaforma.cartella_app(), accesa) {
+            Ok(()) => {
+                diagnosi(if accesa { "impostazioni: modalità riservata accesa" } else { "impostazioni: modalità riservata spenta" });
+                self.impostazioni.riservata = accesa;
+                self.piattaforma.riservata(accesa);
+            }
+            Err(e) => {
+                diagnosi(format!("impostazioni: modalità riservata non scritta ({:?})", e.kind()));
+                self.errore = Some(Errore { titolo: crate::NON_SALVATO, testo: "Non riesco a salvare la scelta nelle Impostazioni.".to_string() });
+            }
         }
     }
 
@@ -326,23 +509,40 @@ mod test {
 
     #[test]
     fn si_blocca_solo_dopo_qualche_minuto_fuori() {
-        let adesso = SystemTime::now();
+        // Tutto sull'orologio dall'accensione.
+        let adesso = Duration::from_secs(10_000);
         let mut b = Blocco::default();
         assert!(!b.da_bloccare(adesso), "mai uscita");
         b.fuori_dal = Some(adesso - Duration::from_secs(30));
         assert!(!b.da_bloccare(adesso));
         b.fuori_dal = Some(adesso - BLOCCO_DOPO);
         assert!(b.da_bloccare(adesso));
-        // L'orologio spostato indietro mentre l'app era fuori: si blocca.
+        // Un'uscita dopo «adesso» non può succedere; se succedesse, si blocca.
         b.fuori_dal = Some(adesso + Duration::from_secs(3600));
         assert!(b.da_bloccare(adesso));
         // Fuori per la finestra dell'impronta, riuscita: non si blocca.
         b.fuori_dal = Some(adesso - BLOCCO_DOPO);
-        b.riuscita_alle = Some(adesso - Duration::from_secs(1));
+        b.riuscita_dall_accensione = Some(adesso - Duration::from_secs(1));
         assert!(!b.da_bloccare(adesso));
         // Un'impronta di prima dell'uscita non conta.
-        b.riuscita_alle = Some(adesso - BLOCCO_DOPO - Duration::from_secs(1));
+        b.riuscita_dall_accensione = Some(adesso - BLOCCO_DOPO - Duration::from_secs(1));
         assert!(b.da_bloccare(adesso));
+    }
+
+    /// Audit del 27/11, A1: l'assenza si misura sull'orologio dall'accensione, che le Impostazioni
+    /// del telefono non spostano. Prima si misurava sull'ora di sistema: rimessa a mano a un
+    /// minuto dopo l'uscita, dieci minuti veri fuori non bloccavano l'app; e un'impronta
+    /// registrata con l'ora avanti toglieva il blocco a ogni uscita dopo.
+    #[test]
+    fn audit_a1_l_ora_del_telefono_non_conta_per_il_blocco() {
+        let uscita = tascabile_platform::dall_accensione();
+        let mut b = Blocco { fuori_dal: Some(uscita), ..Blocco::default() };
+        // Dieci minuti veri fuori: si blocca, qualunque ora dica il telefono (qui non entra).
+        assert!(b.da_bloccare(uscita + Duration::from_secs(600)));
+        assert!(!b.da_bloccare(uscita + Duration::from_secs(60)), "un minuto vero fuori: no");
+        // Un'impronta di prima dell'uscita non toglie il blocco, per quanto «avanti» fosse l'ora.
+        b.riuscita_dall_accensione = uscita.checked_sub(Duration::from_secs(1));
+        assert!(b.da_bloccare(uscita + Duration::from_secs(600)));
     }
 
     #[test]
@@ -351,16 +551,17 @@ mod test {
         let adesso = Duration::from_secs(10_000);
         let mut b = Blocco::default();
         assert!(!b.recente(adesso));
-        b.riuscita_dall_accensione = Some(adesso - Duration::from_secs(60));
+        b.firma_dall_accensione = Some(adesso - Duration::from_secs(60));
         assert!(b.recente(adesso));
-        b.riuscita_dall_accensione = Some(adesso - VALE_UN_IMPRONTA);
+        b.firma_dall_accensione = Some(adesso - VALE_UN_IMPRONTA);
         assert!(!b.recente(adesso));
-        b.riuscita_dall_accensione = Some(adesso + Duration::from_secs(60));
+        b.firma_dall_accensione = Some(adesso + Duration::from_secs(60));
         assert!(!b.recente(adesso));
-        // L'ora di sistema spostata non conta più: la grazia si misura solo dall'accensione.
-        b.riuscita_dall_accensione = Some(adesso - Duration::from_secs(60));
-        b.riuscita_alle = Some(SystemTime::now() + Duration::from_secs(3600));
-        assert!(b.recente(adesso));
+        // Audit del 27/11, A2: un'impronta riuscita per un'altra cosa (sbloccare l'app, cambiare
+        // una protezione) non apre la grazia della firma.
+        b.firma_dall_accensione = None;
+        b.riuscita_dall_accensione = Some(adesso - Duration::from_secs(1));
+        assert!(!b.recente(adesso));
         // L'orologio dall'accensione va avanti da solo.
         let a = tascabile_platform::dall_accensione();
         assert!(tascabile_platform::dall_accensione() >= a);

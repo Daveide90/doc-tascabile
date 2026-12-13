@@ -28,7 +28,7 @@ use eframe::egui::{self, CornerRadius, Rect, RichText, UiBuilder, Vec2, pos2, ve
 use tascabile_files::{Posizione, Posizioni, Recente, Tipo, impronta, tipo_da_nome};
 use tascabile_pdf::lettore::{Conteggio, Esito, Lettore};
 use tascabile_pdf::{Destinazione, ErroreApertura, Genere, Informazioni, Modifica, Motore, Pdf, Segnalibro};
-use tascabile_platform::{TipoTastiera, diagnosi, diagnosi_raffica, genere_indirizzo};
+use tascabile_platform::{TipoTastiera, diagnosi, diagnosi_raffica, genere_indirizzo, link_esterno};
 use tascabile_touch::tema::{self, Carattere};
 use tascabile_touch::{
     BarraAlta, BarraVoci, CampoTesto, Dialogo, FoglioDalFondo, Menu, Peso, Pulsante, PulsanteIcona, RispostaDialogo, SceltaMenu, icone,
@@ -219,6 +219,9 @@ pub(crate) struct PdfAperto {
     /// Le modifiche vanno in una copia (scelto all'avviso delle firme): Salva non tocca
     /// l'originale.
     pub(crate) su_copia: bool,
+    /// Salva ha trovato il file cambiato da un'altra app e non l'ha sovrascritto: l'avviso del
+    /// salvataggio lo dice (audit del 27/11, C3).
+    pub(crate) cambiato_da_fuori: bool,
     /// Una modifica che aspetta la risposta all'avviso delle firme.
     pub(crate) in_attesa_firme: Option<Modifica>,
     /// Quello da fare quando il salvataggio chiesto dal dialogo «Salvare le modifiche?» riesce.
@@ -253,6 +256,9 @@ pub(crate) struct Password {
     chiave: Option<String>,
     /// La copia di recupero da cui si riapre, se si riapre da lì.
     recupero: Option<CopiaPdf>,
+    /// Il PDF è stato ritrovato altrove dai suoi byte: Salva farà una copia (`pdf_ritrovato_altrove`).
+    /// Va tenuto qui, perché dopo la password l'apertura ricomincia da capo.
+    su_copia: bool,
     pub(crate) campo: CampoTesto,
     pub(crate) visibile: bool,
     pub(crate) sbagliata: bool,
@@ -397,6 +403,23 @@ pub(crate) struct AperturaPdf {
     con_password: bool,
     /// La copia di recupero da cui si riapre, se si riapre da lì.
     recupero: Option<CopiaPdf>,
+    /// Salva scriverà una copia in Documents/Tascabile: il recente non era più al suo posto e i
+    /// byte vengono da un file uguale trovato altrove (audit del 27/11, C3).
+    su_copia: bool,
+}
+
+impl AperturaPdf {
+    /// Il file (o l'URI) del PDF che si sta aprendo.
+    pub(crate) fn chiave(&self) -> Option<&str> {
+        self.chiave.as_deref()
+    }
+}
+
+impl Password {
+    /// Il file (o l'URI) del PDF che aspetta la password.
+    pub(crate) fn chiave(&self) -> Option<&str> {
+        self.chiave.as_deref()
+    }
 }
 
 /// Lo zoom all'italiana per la diagnosi: «1,50».
@@ -416,6 +439,15 @@ impl TascabileApp {
 
     /// Riapre i byte di una copia di recupero: senza file (Salva scrive una copia in
     /// Documents/Tascabile) e con le modifiche da salvare.
+    /// Il PDF che si sta aprendo viene da un file uguale trovato altrove, perché il recente non
+    /// era più al suo posto: Salva farà una copia in Documents/Tascabile, non scriverà nel posto
+    /// di prima né nel file trovato (audit del 27/11, C3).
+    pub(crate) fn pdf_ritrovato_altrove(&mut self) {
+        if let Some(a) = self.apertura_pdf.as_mut() {
+            a.su_copia = true;
+        }
+    }
+
     pub(crate) fn avvia_pdf_recuperato(&mut self, byte: Vec<u8>, nome: String, copia: CopiaPdf) {
         self.avvia_pdf(Da::Recupero, Arc::new(byte), nome, None, Instant::now(), None, None, Some(copia));
     }
@@ -463,7 +495,8 @@ impl TascabileApp {
         if let Some(e) = self.editor_mut() {
             e.ponte.chiudi();
         }
-        self.apertura_pdf = Some(AperturaPdf { esito, da, byte, inizio, chiesto: Instant::now(), nome, chiave, con_password, recupero });
+        self.apertura_pdf =
+            Some(AperturaPdf { esito, da, byte, inizio, chiesto: Instant::now(), nome, chiave, con_password, recupero, su_copia: false });
     }
 
     /// A ogni passo: se il PDF che si apre è pronto, va nel lettore (il documento dell'Editor si
@@ -549,7 +582,8 @@ impl TascabileApp {
                     informazioni: None,
                     modo,
                     firme_accettate: false,
-                    su_copia: false,
+                    su_copia: a.su_copia,
+                    cambiato_da_fuori: false,
                     in_attesa_firme: None,
                     dopo_il_salvataggio: None,
                     salvato: false,
@@ -588,6 +622,7 @@ impl TascabileApp {
                     nome: a.nome,
                     chiave: a.chiave,
                     recupero: a.recupero,
+                    su_copia: a.su_copia,
                     campo: CampoTesto::segreto(),
                     visibile: false,
                     sbagliata,
@@ -758,7 +793,9 @@ impl TascabileApp {
                 let firme = if stato.protezione.sola_lettura() {
                     format!(" · {}", t("solo lettura"))
                 } else if stato.protezione.firmato() {
-                    format!(" · {}", t("firmato"))
+                    // Audit del 27/11, C2: «firmato» solo se le firme sono intatte; se il documento
+                    // è cambiato dopo, o una firma non si è potuta controllare, lo si dice.
+                    format!(" · {}", t(stato.informazioni.firme.in_breve()))
                 } else {
                     String::new()
                 };
@@ -1057,6 +1094,16 @@ impl TascabileApp {
         match d {
             Destinazione::Pagina { pagina, .. } => diagnosi(format!("pdf: link alla pagina {}", pagina + 1)),
             Destinazione::Indirizzo(indirizzo) => match genere_indirizzo(&indirizzo) {
+                // Audit del 27/11, C1: una pagina web con un nome utente davanti al sito
+                // («https://www.banca.it@altro.example/») non si propone: serve solo a far
+                // leggere un sito per un altro.
+                Some(genere) if link_esterno(&indirizzo).is_none() => {
+                    diagnosi(format!("pdf: link esterno ({genere}) che nasconde il sito, non proposto"));
+                    self.errore = Some(Errore {
+                        titolo: LINK_CHE_NON_SI_APRE,
+                        testo: "Questo link nasconde il sito dove porta davvero: Tascabile non lo apre.".to_string(),
+                    });
+                }
                 Some(genere) => {
                     diagnosi(format!("pdf: link esterno toccato ({genere}), si chiede"));
                     if let Some(p) = self.pdf.as_mut() {
@@ -1081,7 +1128,25 @@ impl TascabileApp {
     /// Il dialogo di un link esterno: l'indirizzo e dove si apre; «Apri» lo manda al browser.
     pub(crate) fn mostra_link_esterno(&mut self, ctx: &egui::Context) {
         let Some(indirizzo) = self.pdf.as_ref().and_then(|p| p.link_esterno.clone()) else { return };
-        let testo = tascabile_touch::tf!("{}\n\nSi apre fuori da Tascabile, nel browser o nell'app della posta.", accorciato(&indirizzo));
+        // Audit del 27/11, C1: prima di tutto dove porta, per intero e su una riga sua (il sito
+        // come lo leggerà il browser, o il destinatario della mail); sotto l'indirizzo, che se è
+        // lungo si accorcia. Prima c'era solo l'indirizzo tagliato a 120 caratteri: con un nome
+        // lungo il sito vero, che sta in fondo al nome, non si vedeva.
+        let Some(link) = link_esterno(&indirizzo) else {
+            if let Some(p) = self.pdf.as_mut() {
+                p.link_esterno = None;
+            }
+            return;
+        };
+        let dove = match link.genere {
+            _ if link.destinazione.is_empty() => String::new(),
+            "posta" => format!("{}\n\n", tascabile_touch::tf!("Scrivi a: {}", link.destinazione)),
+            _ => format!("{}\n\n", tascabile_touch::tf!("Sito: {}", link.destinazione)),
+        };
+        let testo = format!(
+            "{dove}{}",
+            tascabile_touch::tf!("{}\n\nSi apre fuori da Tascabile, nel browser o nell'app della posta.", accorciato(&link.indirizzo))
+        );
         let risposta = Dialogo::new(egui::Id::new("link_esterno"), APRIRE_IL_LINK)
             .testo(&testo)
             .pulsante(ANNULLA, Peso::Testo)
@@ -1131,6 +1196,8 @@ impl TascabileApp {
             .voce(icone::CROP, crate::pdf_ritaglio::RITAGLIA)
             .separatore()
             .voce(icone::INFO, INFORMAZIONI)
+            .separatore()
+            .voce_spiegata(icone::VISIBILITY_OFF, crate::pseudonimi::NASCONDI, crate::pseudonimi::PER_L_IA)
             .mostra(ctx, pos2(zona.right() - MENU_DESTRA, zona.top() + MENU_SOTTO));
         let Some(scelta) = scelta else { return };
         self.menu_pdf = false;
@@ -1157,6 +1224,7 @@ impl TascabileApp {
             SceltaMenu::Voce(10) => self.apri_ruota_pdf(),
             SceltaMenu::Voce(11) => self.apri_ritaglio_pdf(),
             SceltaMenu::Voce(12) => self.apri_informazioni_pdf(),
+            SceltaMenu::Voce(13) => self.pseudonimi_dal_pdf(ctx),
             _ => {}
         }
     }
@@ -1271,7 +1339,11 @@ impl TascabileApp {
             self.piattaforma.hide_keyboard();
         }
         diagnosi("pdf: password data, si riapre");
+        let su_copia = p.su_copia;
         self.avvia_pdf(p.da, p.byte, p.nome, p.chiave, Instant::now(), Some(password), Some(p.impronta), p.recupero);
+        if su_copia {
+            self.pdf_ritrovato_altrove();
+        }
     }
 
     /// Annulla (o Indietro) nel dialogo della password: il PDF non si apre.

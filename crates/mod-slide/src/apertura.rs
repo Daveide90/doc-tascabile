@@ -1,6 +1,7 @@
 //! Aprire una presentazione dai suoi byte coi crate di DeckCraft, senza il motore: sono le righe
-//! di `open_other` e `install_embedded_fonts` del motore rifatte qui (ricerca DeckCraft, sezione
-//! 13), da riallineare quando si cambia il commit fissato.
+//! di `open_other` del motore rifatte qui (ricerca DeckCraft, sezione 13), da riallineare quando
+//! si cambia il commit fissato. Il suo `install_embedded_fonts` qui non c'è più: i caratteri
+//! incorporati nelle presentazioni non si caricano (audit del 27/11, D2, D3 e D5).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -24,6 +25,7 @@ pub const TETTI: tascabile_files::archivio::Tetti = tascabile_files::archivio::T
     totale_testo: 96 * MB,
     totale: 320 * MB,
     elementi: 2_000_000,
+    attributi: 4_000_000,
 };
 
 /// I modi in cui una presentazione non si apre. Nella diagnosi va solo `diagnosi()`, sullo
@@ -185,7 +187,13 @@ impl Presentazione {
             Ok(()) | Err(ErroreZip::NonValido) => {}
             // Un archivio che si legge in due modi non va a DeckCraft (CVE-2026-115905).
             Err(ErroreZip::CompressioneIgnota | ErroreZip::Rovinato | ErroreZip::Incoerente) => return Err(Genere::Illeggibile.into()),
-            Err(ErroreZip::TroppeVoci | ErroreZip::VoceTroppoGrande | ErroreZip::TroppoGrande | ErroreZip::TroppiElementi) => {
+            Err(
+                ErroreZip::TroppeVoci
+                | ErroreZip::VoceTroppoGrande
+                | ErroreZip::TroppoGrande
+                | ErroreZip::TroppiElementi
+                | ErroreZip::TroppiAttributi,
+            ) => {
                 return Err(Genere::Gonfiata.into());
             }
         }
@@ -202,7 +210,11 @@ impl Presentazione {
                 Ok(Err(_)) => return Err(Genere::Illeggibile.into()),
                 Err(_) => return Err(Genere::PanicoDelLettore.into()),
             };
-            carica_i_font(&p);
+            // I caratteri incorporati nel file non si caricano (audit del 27/11, D2, D3 e D5): il
+            // database dei caratteri di DeckCraft è uno per tutta l'app e non si svuota, quindi
+            // quelli di una presentazione valevano anche per tutte quelle aperte dopo. Il testo
+            // si disegna coi caratteri inclusi nell'app; le parti dei caratteri restano nel
+            // documento così come sono.
             return Ok(Presentazione { doc: Arc::new(p), perse });
         }
         Err(Self::perche_no(byte).into())
@@ -297,120 +309,6 @@ pub struct Immagine {
 fn e_odp(byte: &[u8]) -> bool {
     const TIPO: &[u8] = b"mimetypeapplication/vnd.oasis.opendocument.presentation";
     byte.starts_with(b"PK") && byte.get(30..30 + TIPO.len()) == Some(TIPO)
-}
-
-/// I font incorporati nel file nel database dei font, così il testo in quella famiglia si
-/// disegna col font del file: `install_embedded_fonts` del motore (`crates/engine/src/fonts.rs`).
-/// Quelli MicroType Express non hanno un TrueType dentro e restano fuori. Il database è uno solo
-/// per tutta l'app e non si svuota: entra solo un font che non può cambiare come si vedono le
-/// presentazioni aperte dopo (`font_ammesso`).
-fn carica_i_font(p: &Presentation) {
-    let db = deckcraft_fonts::FontDb::global();
-    for font in &p.embedded_fonts {
-        for id in font.faces().into_iter().flatten() {
-            let Some(parte) = p.media(id) else { continue };
-            let Some(sfnt) = deckcraft_fonts::embedded_sfnt(&parte.data) else { continue };
-            if font_ammesso(sfnt, db) {
-                db.add_font(sfnt.to_vec());
-            }
-        }
-    }
-}
-
-/// Le famiglie che i documenti chiedono di solito e quelle che DeckCraft usa al loro posto: le
-/// chiavi e i sostituti di `deckcraft_fonts::substitutes` (che si chiede anche a ogni nome, per
-/// quelle aggiunte dopo), Calibri (`MISSING_FONT_FAMILY`), con cui si disegnano tutte le famiglie
-/// che mancano, e i ripieghi.
-const FAMIGLIE_COMUNI: &[&str] = &[
-    "Calibri",
-    "Calibri Light",
-    "Cambria",
-    "Cambria Math",
-    "Arial",
-    "Arial Nova",
-    "Arial Black",
-    "Arial Narrow",
-    "Helvetica",
-    "Helvetica Neue",
-    "Times New Roman",
-    "Times",
-    "Courier New",
-    "Courier",
-    "Consolas",
-    "Menlo",
-    "Aptos",
-    "Aptos Display",
-    "Aptos Narrow",
-    "Segoe UI",
-    "Segoe UI Light",
-    "Segoe UI Semibold",
-    "Tahoma",
-    "Verdana",
-    "Georgia",
-    "Garamond",
-    "Book Antiqua",
-    "Palatino",
-    "Palatino Linotype",
-    "Constantia",
-    "Century Gothic",
-    "Avenir",
-    "Avenir Next",
-    "Futura",
-    "Gill Sans",
-    "Gill Sans MT",
-    "Trebuchet MS",
-    "Corbel",
-    "Candara",
-    "Franklin Gothic",
-    "Franklin Gothic Book",
-    "Franklin Gothic Medium",
-    "Univers",
-    "Open Sans",
-    "Lato",
-    "Roboto",
-    "Montserrat",
-    "Poppins",
-    "Nunito Sans",
-    "Playfair Display",
-    "Merriweather",
-    "Source Serif 4",
-    "Source Serif Pro",
-    "Source Sans 3",
-    "Source Sans Pro",
-    "Impact",
-    "Carlito",
-    "Caladea",
-    "Liberation Sans",
-    "Liberation Serif",
-    "Liberation Mono",
-    "Inter",
-    "Ubuntu",
-    "DejaVu Sans",
-    "Noto Sans",
-    "Symbol",
-    "Wingdings",
-];
-
-/// Un font incorporato entra nel database se porta solo famiglie nuove, che non sono già nel
-/// database (incorporate da una presentazione di prima, o del sistema) e non sono famiglie comuni,
-/// nemmeno come nome vecchio del font: un file ostile con un falso «Calibri», con le cifre
-/// disegnate scambiate, cambierebbe i numeri di tutte le presentazioni aperte dopo (audit del
-/// 30/10, problema 1). Le famiglie si leggono come le legge DeckCraft, in un database di prova.
-fn font_ammesso(sfnt: &[u8], db: &deckcraft_fonts::FontDb) -> bool {
-    let comune = |f: &str| {
-        FAMIGLIE_COMUNI.iter().any(|c| c.eq_ignore_ascii_case(f.trim()))
-            || f.trim().eq_ignore_ascii_case(deckcraft_fonts::MISSING_FONT_FAMILY)
-            || !deckcraft_fonts::substitutes(f.trim()).is_empty()
-    };
-    let prova = deckcraft_fonts::FontDb::with_font_dirs(Vec::new());
-    let prima: Vec<String> = prova.families();
-    let comuni_prima: Vec<bool> = FAMIGLIE_COMUNI.iter().map(|c| prova.has_family(c)).collect();
-    if prova.add_font(sfnt.to_vec()) == 0 {
-        return false;
-    }
-    let nuove: Vec<String> = prova.families().into_iter().filter(|f| !prima.iter().any(|p| p.eq_ignore_ascii_case(f))).collect();
-    let prende_un_nome_comune = FAMIGLIE_COMUNI.iter().zip(&comuni_prima).any(|(c, prima)| !prima && prova.has_family(c));
-    !nuove.is_empty() && !prende_un_nome_comune && nuove.iter().all(|f| !comune(f) && !db.has_family(f))
 }
 
 #[cfg(test)]
@@ -515,20 +413,24 @@ pub(crate) mod test {
         fuori
     }
 
-    /// Un font incorporato con il nome di una famiglia che i documenti chiedono di solito (qui
-    /// Calibri, con cui DeckCraft disegna anche le famiglie che mancano) non entra nel database
-    /// dei font, che è uno per tutta l'app: cambierebbe come si vedono le presentazioni aperte
-    /// dopo (audit del 30/10, problema 1). Uno col suo nome entra, e la presentazione si apre.
+    /// Audit del 27/11, D2, D3 e D5: i caratteri incorporati in una presentazione non si caricano
+    /// più. Il database dei caratteri di DeckCraft è uno per tutta l'app e non si svuota: il primo
+    /// file che portava una famiglia rara la imponeva a tutte le presentazioni aperte dopo, una
+    /// raccolta poteva aggiungere stili a una famiglia già inclusa, e una con milioni di facce
+    /// finiva la memoria. La presentazione si apre lo stesso, coi caratteri inclusi nell'app al
+    /// posto dei suoi (decisione dell'autore del 27/11).
     #[test]
-    fn un_font_incorporato_non_cambia_le_presentazioni_dopo() {
+    fn audit_d5_i_caratteri_incorporati_nelle_slide_non_si_caricano() {
         let db = deckcraft_fonts::FontDb::global();
         assert_eq!(db.document_face("Calibri", "Regular").family, "Carlito");
         let p = Presentazione::apri(&lezione_col_font(&carlito_chiamato("Calibri"))).expect("si apre");
         assert_eq!(p.doc.embedded_fonts.len(), 1, "la prova non ha incorporato il font");
         assert_eq!(db.document_face("Calibri", "Regular").family, "Carlito", "il font incorporato ha preso il posto di Calibri");
+        // Nemmeno una famiglia col suo nome, che prima entrava e restava per tutte quelle dopo.
         assert!(!db.has_family("Pippoli"));
-        Presentazione::apri(&lezione_col_font(&carlito_chiamato("Pippoli"))).expect("si apre");
-        assert!(db.has_family("Pippoli"), "un font col suo nome deve entrare");
+        let p = Presentazione::apri(&lezione_col_font(&carlito_chiamato("Pippoli"))).expect("si apre");
+        assert_eq!(p.doc.embedded_fonts.len(), 1);
+        assert!(!db.has_family("Pippoli"), "un carattere incorporato non entra più nel database, che è di tutta l'app");
     }
 
     /// Una presentazione costruita per gonfiarsi (una slide di 33 MB di XML in pochi KB) non arriva

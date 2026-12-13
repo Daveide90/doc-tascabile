@@ -1123,7 +1123,7 @@ impl TascabileApp {
     }
 
     /// Il campo di Dividi o di Proteggi lascia la tastiera e si svuota (una password non resta).
-    fn chiudi_campo_pagine(&mut self) {
+    pub(crate) fn chiudi_campo_pagine(&mut self) {
         // Prima si svuota col fuoco, così anche la tastiera riceve il campo vuoto.
         if let Some(p) = self.pdf.as_mut()
             && let Some(st) = p.pagine.campo.svuota()

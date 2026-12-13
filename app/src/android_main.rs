@@ -19,15 +19,13 @@ fn android_main(app: AndroidApp) {
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)
             .with_tag("tascabile")
-            // winit scrive ogni TextEvent (col testo battuto) a livello warn: si tace. Così lopdf,
-            // che scrive i caratteri del testo che non sa codificare, i crate del disegno dei
-            // PDF, che possono scrivere i nomi dei font del documento, e il lettore dei .pptx,
-            // che scrive i nomi delle parti del file e pezzi del suo XML.
-            .with_filter(
-                env_filter::Builder::new()
-                    .parse("info,winit=error,lopdf=off,hayro=off,hayro_interpret=off,hayro_syntax=off,vello_common=off,deckcraft_pptx=off")
-                    .build(),
-            ),
+            // Nel log di Android scrivono solo i nostri crate (tutti cominciano con «tascabile»),
+            // che non ci mettono mai testi né nomi di file. Di base il log tace: winit scrive
+            // ogni TextEvent col testo battuto, lopdf i caratteri che non sa codificare, i crate
+            // del disegno dei PDF i nomi dei font del documento, i lettori di Word e Slide i nomi
+            // delle parti del file e pezzi del loro XML. Fino alla 0.10.2 era una lista di chi
+            // tacere, e chi non era elencato scriveva (audit del 27/11, E2).
+            .with_filter(env_filter::Builder::new().parse("off,tascabile=info").build()),
     );
     // Un panico nel log e nella diagnosi con file e riga soltanto: il messaggio può avere del testo.
     tascabile_platform::installa_gancio_dei_panici();

@@ -83,9 +83,11 @@ enum VoceMenu {
     Pagina,
     Revisioni,
     Informazioni,
+    /// «Nascondi i dati personali»: il testo del documento, per l'IA (`pseudonimi`).
+    NascondiDati,
 }
 
-const VOCI_MENU: [VoceMenu; 13] = [
+const VOCI_MENU: [VoceMenu; 14] = [
     VoceMenu::File(Comando::Salva),
     VoceMenu::File(Comando::SalvaCopia),
     VoceMenu::Rinomina,
@@ -99,6 +101,7 @@ const VOCI_MENU: [VoceMenu; 13] = [
     VoceMenu::Pagina,
     VoceMenu::Revisioni,
     VoceMenu::Informazioni,
+    VoceMenu::NascondiDati,
 ];
 
 /// Le voci del foglio «Inserisci»: (cosa, icona, nome).
@@ -503,6 +506,8 @@ impl TascabileApp {
             .voce(icone::MARGIN, crate::foglio_pagina::PAGINA)
             .voce(icone::TRACK_CHANGES, crate::foglio_revisioni::REVISIONI)
             .voce(icone::INFO, "Informazioni sul documento")
+            .separatore()
+            .voce_spiegata(icone::VISIBILITY_OFF, crate::pseudonimi::NASCONDI, crate::pseudonimi::PER_L_IA)
             .mostra(ctx, pos2(zona.right() - MENU_DESTRA, zona.top() + MENU_SOTTO));
         let Some(scelta) = scelta else { return };
         self.menu_editor = false;
@@ -519,6 +524,7 @@ impl TascabileApp {
             Some(VoceMenu::Pagina) => self.apri_foglio_pagina(),
             Some(VoceMenu::Revisioni) => self.apri_revisioni(),
             Some(VoceMenu::Informazioni) => self.apri_informazioni(),
+            Some(VoceMenu::NascondiDati) => self.pseudonimi_dal_word(),
             None => {}
         }
     }

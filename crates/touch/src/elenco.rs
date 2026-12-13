@@ -73,8 +73,10 @@ pub enum Tipo {
     /// Un foglio di calcolo.
     Foglio,
     Cartella,
-    /// Un file che l'app non apre (una foto, un archivio): grigio come le cartelle.
+    /// Un file che l'app non apre (una foto): grigio come le cartelle.
     Altro,
+    /// Un archivio compresso (zip, tar, gz): grigio, con l'icona della cartella compressa.
+    Archivio,
 }
 
 impl Tipo {
@@ -85,7 +87,7 @@ impl Tipo {
             Tipo::Pdf => (tema::rosso(), tema::rosso_tenue()),
             Tipo::Slide => (tema::ocra(), tema::ocra_tenue()),
             Tipo::Foglio => (tema::verde(), tema::verde_tenue()),
-            Tipo::Cartella | Tipo::Altro => (tema::matita(), tema::velo()),
+            Tipo::Cartella | Tipo::Altro | Tipo::Archivio => (tema::matita(), tema::velo()),
         }
     }
 
@@ -97,6 +99,7 @@ impl Tipo {
             Tipo::Foglio => icone::TABLE,
             Tipo::Cartella => icone::FOLDER,
             Tipo::Altro => icone::TEXT_SNIPPET,
+            Tipo::Archivio => icone::FOLDER_ZIP,
         }
     }
 }
@@ -447,25 +450,51 @@ impl<'a> Menu<'a> {
             .pivot(self.perno)
             .fixed_pos(angolo);
         let mut scelta = None;
+        // Un menu più alto dello schermo libero (il menu del PDF con «Ripeti» in cima, su un
+        // telefono basso) scorre: altrimenti le voci in fondo restavano fuori, tagliate.
+        let alto_massimo = (ctx.content_rect().height() - 2.0 * MARGINE_DEL_MENU).max(tema::VOCE_MENU);
+        // Un menu che scorre si riapre dall'inizio: egui ricorda lo scorrimento per id, e le prime
+        // voci resterebbero fuori dalla vista. «Riaperto»: al frame di prima il menu non c'era.
+        let visto = egui::Id::new(("menu_visto", self.id));
+        let frame = ctx.cumulative_frame_nr();
+        let riaperto = ctx.data_mut(|d| {
+            let ultimo = d.get_temp::<u64>(visto);
+            d.insert_temp(visto, frame);
+            ultimo.is_none_or(|u| frame > u + 1)
+        });
         let risposta = Modal::new(self.id).area(area).frame(Frame::NONE).backdrop_color(Color32::TRANSPARENT).show(ctx, |ui| {
-            Scheda::new().raggio(tema::RAGGIO_MENU).ombra(tema::OMBRA_MENU).margine(Margin::symmetric(0, 8)).show(ui, |ui| {
+            Scheda::new().raggio(tema::RAGGIO_MENU).ombra(tema::OMBRA_MENU).margine(Margin::symmetric(0, MARGINE_DEL_MENU as i8)).show(ui, |ui| {
                 ui.set_width(tema::MENU);
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let mut n = 0;
-                for v in self.voci {
-                    match v {
-                        VoceMenu::Voce { icona, etichetta, sotto, primo, rosso } => {
-                            if voce_del_menu(ui, icona, etichetta, sotto, primo, rosso).clicked() {
-                                scelta = Some(SceltaMenu::Voce(n));
+                // Lo spazio della scheda è quello ricordato dall'area al frame prima (al primo,
+                // una misura di base): senza questo la parte che scorre non crescerebbe mai oltre.
+                ui.set_max_height(alto_massimo);
+                let mut voci = egui::ScrollArea::vertical()
+                    .id_salt("voci")
+                    .max_height(alto_massimo)
+                    .auto_shrink([false, true])
+                    .scroll_source(egui::scroll_area::ScrollSource::ALL);
+                if riaperto {
+                    voci = voci.vertical_scroll_offset(0.0);
+                }
+                voci.show(ui, |ui| {
+                    ui.set_width(tema::MENU);
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    let mut n = 0;
+                    for v in self.voci {
+                        match v {
+                            VoceMenu::Voce { icona, etichetta, sotto, primo, rosso } => {
+                                if voce_del_menu(ui, icona, etichetta, sotto, primo, rosso).clicked() {
+                                    scelta = Some(SceltaMenu::Voce(n));
+                                }
+                                n += 1;
                             }
-                            n += 1;
-                        }
-                        VoceMenu::Separatore => {
-                            let (r, _) = ui.allocate_exact_size(vec2(tema::MENU, 13.0), Sense::hover());
-                            ui.painter().rect_filled(Rect::from_center_size(r.center(), vec2(tema::MENU, 1.0)), 0.0, tema::filo());
+                            VoceMenu::Separatore => {
+                                let (r, _) = ui.allocate_exact_size(vec2(tema::MENU, 13.0), Sense::hover());
+                                ui.painter().rect_filled(Rect::from_center_size(r.center(), vec2(tema::MENU, 1.0)), 0.0, tema::filo());
+                            }
                         }
                     }
-                }
+                });
             })
         });
         if scelta.is_none() && risposta.backdrop_response.clicked() {
@@ -514,6 +543,9 @@ fn voce_del_menu(ui: &mut Ui, icona: &str, etichetta: &str, sotto: Option<&str>,
     }
     r
 }
+
+/// Il margine sopra e sotto le voci del menu, dentro il foglio bianco.
+const MARGINE_DEL_MENU: f32 = 8.0;
 
 /// Fra l'etichetta di una voce del menu e la riga che la spiega.
 const FRA_ETICHETTA_E_SPIEGA: f32 = 1.0;
@@ -630,6 +662,7 @@ mod test {
         assert_eq!(Tipo::Slide.icona(), icone::SLIDESHOW);
         assert_eq!(Tipo::Cartella.icona(), icone::FOLDER);
         assert_eq!(Tipo::Altro.icona(), icone::TEXT_SNIPPET);
+        assert_eq!((Tipo::Archivio.colori(), Tipo::Archivio.icona()), ((tema::matita(), tema::velo()), icone::FOLDER_ZIP));
     }
 
     #[test]
@@ -801,6 +834,64 @@ mod test {
         assert_eq!(fili.len(), 1);
         assert_eq!(fili[0].width(), tema::MENU);
         assert!(riempiti(&h, tema::foglio()).iter().any(|r| r.width() == tema::MENU && r.contains_rect(info)));
+    }
+
+    /// Un menu più alto dello schermo (il menu del PDF con «Ripeti» in cima, su un telefono basso)
+    /// resta nello schermo e scorre: le voci in fondo si portano in vista e si toccano.
+    #[test]
+    fn un_menu_piu_alto_dello_schermo_scorre() {
+        let mut h = banco(
+            |ui, scelte: &mut Vec<SceltaMenu>| {
+                let nomi: Vec<String> = (1..=25).map(|i| format!("Voce {i}")).collect();
+                let mut menu = Menu::new("lungo");
+                for nome in &nomi {
+                    menu = menu.voce(icone::INFO, nome);
+                }
+                scelte.extend(menu.mostra(ui.ctx(), ANGOLO));
+            },
+            Vec::new(),
+        );
+        let schermo = egui::Rect::from_min_size(egui::Pos2::ZERO, SCHERMO);
+        assert!(schermo.contains_rect(h.get_by_label("Voce 1").rect()));
+        h.get_by_label("Voce 25").scroll_to_me();
+        h.run_steps(6);
+        let ultima = h.get_by_label("Voce 25").rect();
+        assert!(schermo.contains_rect(ultima), "l'ultima voce non si porta nello schermo: {ultima:?}");
+        h.get_by_label("Voce 25").click();
+        h.run_steps(2);
+        assert_eq!(h.state(), &[SceltaMenu::Voce(24)]);
+    }
+
+    /// Revisione dello schermo «Nascondi i dati personali» del 12/12, B5: un menu che scorre,
+    /// lasciato in fondo, si riapre dall'inizio. egui ricorda lo scorrimento per id, e la volta
+    /// dopo le prime voci («Salva») restavano fuori dalla vista, in alto.
+    #[test]
+    fn un_menu_che_scorre_si_riapre_dall_inizio() {
+        let mut h = banco(
+            |ui, aperto: &mut bool| {
+                if !*aperto {
+                    return;
+                }
+                let nomi: Vec<String> = (1..=25).map(|i| format!("Voce {i}")).collect();
+                let mut menu = Menu::new("lungo");
+                for nome in &nomi {
+                    menu = menu.voce(icone::INFO, nome);
+                }
+                let _ = menu.mostra(ui.ctx(), ANGOLO);
+            },
+            true,
+        );
+        let schermo = egui::Rect::from_min_size(egui::Pos2::ZERO, SCHERMO);
+        h.get_by_label("Voce 25").scroll_to_me();
+        h.run_steps(6);
+        assert!(!schermo.contains_rect(h.get_by_label("Voce 1").rect()), "il menu non è scorso: la prova non prova niente");
+        // Chiuso e riaperto.
+        *h.state_mut() = false;
+        h.run_steps(3);
+        *h.state_mut() = true;
+        h.run_steps(3);
+        let prima = h.get_by_label("Voce 1").rect();
+        assert!(schermo.contains_rect(prima), "il menu si è riaperto scorso: la prima voce sta in {prima:?}");
     }
 
     #[test]

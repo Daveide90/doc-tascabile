@@ -59,11 +59,12 @@ pub(crate) struct Impagina {
 /// Quanto il thread aspetta al più il dizionario prima di impaginare senza.
 const ATTESA_DIZIONARIO: Duration = Duration::from_secs(8);
 
-/// Com'è andata la lettura, oltre ai byte: lo stesso file trovato nelle cartelle per «Apri con»,
-/// un recente ritrovato altrove dalla sua impronta, e l'impronta dei byte letti.
+/// Com'è andata la lettura, oltre ai byte: un recente ritrovato altrove dalla sua impronta, e
+/// l'impronta dei byte letti.
 #[derive(Default)]
 struct Esito {
-    stesso_file: bool,
+    /// Il recente non era più al suo posto: i byte vengono da un file uguale trovato altrove nel
+    /// telefono. Quel file non diventa né il recente né il posto dove si salva.
     spostato: bool,
     impronta: Option<ImprontaFile>,
     /// L'impaginazione fatta qui aveva già il dizionario.
@@ -88,17 +89,11 @@ pub(crate) enum Sorgente {
     Nessuna(ErroreLettura),
 }
 
-/// Il documento: come si chiama e dove sta. «Apri con» può ritrovarlo nelle cartelle.
+/// Il documento: come si chiama e dove sta.
 pub(crate) struct Dove {
     pub(crate) nome: String,
     pub(crate) chiave: Option<String>,
     pub(crate) origine: Origine,
-}
-
-/// Per «Apri con»: dove cercare lo stesso file, e quale app l'ha mandato.
-pub(crate) struct CercaStesso {
-    pub(crate) radice: PathBuf,
-    pub(crate) da_app: Option<&'static str>,
 }
 
 /// Che cosa torna dal thread.
@@ -125,6 +120,8 @@ pub(crate) struct AperturaDocumento {
     da: Da,
     richiesta: Richiesta,
     inizio: Instant,
+    /// Il file del telefono che si apre (non un URI): i lavori sui file non lo spostano.
+    percorso: Option<PathBuf>,
 }
 
 /// Legge un file della memoria; se non si trova, riprova dopo un attimo (`ATTESE_NON_TROVATO`).
@@ -142,15 +139,26 @@ fn leggi_con_attese(p: &std::path::Path) -> Result<Vec<u8>, ErroreLettura> {
     letti
 }
 
+/// I byte del recente ritrovato altrove dalla sua impronta, letti con `leggi`. La ricerca
+/// controlla l'impronta in una lettura e rende solo il percorso; questi byte arrivano da una
+/// seconda lettura, e fra le due un'altra app può aver cambiato il file. Valgono solo se hanno
+/// ancora quell'impronta (giro di audit del 13/12, A4): altrimenti sotto il nome del recente si
+/// aprirebbe un contenuto che non è il suo.
+fn byte_del_ritrovato(r: &Ritrova, leggi: impl Fn(&std::path::Path) -> Result<Vec<u8>, ErroreLettura>) -> Option<Vec<u8>> {
+    let percorso = tascabile_files::cerca_per_impronta(&r.radice, &r.impronta)?;
+    leggi(&percorso).ok().filter(|byte| ImprontaFile::di(byte) == r.impronta)
+}
+
 /// Il lavoro del thread: legge (o ritrova dall'impronta un recente che non è più al suo posto),
-/// cerca lo stesso file nelle cartelle per «Apri con», riconosce il tipo, apre il testo.
-fn lavora(
-    sorgente: Sorgente,
-    mut dove: Dove,
-    cerca: Option<CercaStesso>,
-    ritrova: Option<Ritrova>,
-    impagina: Option<Impagina>,
-) -> (Pronto, Dove, Esito) {
+/// riconosce il tipo, apre il testo.
+///
+/// Audit del 27/11, C3: un file che ha gli stessi byte non è per questo «lo stesso file». Fino
+/// alla 0.10.2 un documento arrivato con «Apri con» si apriva dal file uguale trovato nelle
+/// cartelle, che diventava il recente e il posto dove Salva scriveva; e così un recente ritrovato
+/// altrove. Un'altra app poteva piazzare quel file apposta e poi cambiarlo. Ora «Apri con» resta
+/// quello che è arrivato, e un recente ritrovato dai byte si apre senza cambiare né la sua voce
+/// né dove si salva: Salva fa una copia in Documents/Tascabile.
+fn lavora(sorgente: Sorgente, mut dove: Dove, ritrova: Option<Ritrova>, impagina: Option<Impagina>) -> (Pronto, Dove, Esito) {
     let mut esito = Esito::default();
     let letti = match sorgente {
         Sorgente::Percorso(p) => leggi_con_attese(&p),
@@ -161,33 +169,18 @@ fn lavora(
         Ok(byte) => byte,
         // Non c'è più al suo posto: lo stesso file, con gli stessi byte, altrove nel telefono.
         Err(e) if e.genere == "NotFound" || non_si_apre_piu(&e.genere) => {
-            let trovato =
-                ritrova.and_then(|r| tascabile_files::cerca_per_impronta(&r.radice, &r.impronta)).and_then(|p| leggi_file(&p).ok().map(|b| (p, b)));
-            let Some((percorso, byte)) = trovato else { return (Pronto::NonLetto(e), dove, esito) };
+            let Some(byte) = ritrova.and_then(|r| byte_del_ritrovato(&r, leggi_file)) else { return (Pronto::NonLetto(e), dove, esito) };
             esito.spostato = true;
-            if let Some(n) = percorso.file_name().and_then(|n| n.to_str()) {
-                dove.nome = n.to_string();
+            // Un file della memoria che non c'è più: il documento si apre come una copia ancora
+            // da salvare (un URI resta un URI: Salva fa già una copia).
+            if matches!(dove.origine, Origine::File(_)) {
+                dove.origine = Origine::Recuperato { nome: dove.nome.clone() };
             }
-            dove.chiave = percorso.to_str().map(str::to_string);
-            dove.origine = Origine::File(percorso);
             byte
         }
         Err(e) => return (Pronto::NonLetto(e), dove, esito),
     };
     esito.impronta = Some(ImprontaFile::di(&byte));
-    // Lo stesso file nelle cartelle del telefono (WhatsApp, Telegram, Download): si apre da lì,
-    // così resta nei recenti anche quando il permesso di «Apri con» se ne va, e Salva scrive nel
-    // file (segnalazione dell'autore del 3/11). Solo un file con gli stessi byte.
-    if let Some(c) = cerca
-        && let Some(percorso) = tascabile_files::lo_stesso_file(&c.radice, &dove.nome, &byte, c.da_app)
-    {
-        esito.stesso_file = true;
-        if let Some(n) = percorso.file_name().and_then(|n| n.to_str()) {
-            dove.nome = n.to_string();
-        }
-        dove.chiave = percorso.to_str().map(str::to_string);
-        dove.origine = Origine::File(percorso);
-    }
     let nome = dove.nome.as_str();
     // Anche un file che si chiama PDF (o arriva col tipo del PDF) ma non comincia con %PDF va
     // al lettore PDF, che dice in italiano che è vuoto o rovinato (analisi del 27/10, lettura I4).
@@ -227,15 +220,7 @@ impl TascabileApp {
     /// Apre un documento sul thread «documento-apertura»: arriva in
     /// [`passo_apertura_documento`](Self::passo_apertura_documento). Un'apertura di prima, non
     /// ancora arrivata, si lascia andare.
-    pub(crate) fn avvia_apertura(
-        &mut self,
-        da: Da,
-        richiesta: Richiesta,
-        sorgente: Sorgente,
-        dove: Dove,
-        cerca: Option<CercaStesso>,
-        ritrova: Option<Ritrova>,
-    ) {
+    pub(crate) fn avvia_apertura(&mut self, da: Da, richiesta: Richiesta, sorgente: Sorgente, dove: Dove, ritrova: Option<Ritrova>) {
         // Un altro documento al posto del PDF che chiedeva la password, e del foglio di calcolo
         // che si stava aprendo: finito dopo, chiuderebbe questo (revisione del 3/11).
         self.annulla_password();
@@ -252,10 +237,14 @@ impl TascabileApp {
             ortografia: self.impostazioni.ortografia,
             aspetta_dizionario: self.dizionario_in_carico(),
         });
+        let percorso = match &dove.origine {
+            Origine::File(p) => Some(p.clone()),
+            _ => None,
+        };
         let (manda, esito) = std::sync::mpsc::channel();
         let risveglio = self.risveglio.clone();
         let lavoro = move || {
-            let _ = manda.send(lavora(sorgente, dove, cerca, ritrova, impagina));
+            let _ = manda.send(lavora(sorgente, dove, ritrova, impagina));
             risveglio();
         };
         if let Err(e) = std::thread::Builder::new().name("documento-apertura".into()).stack_size(STACK).spawn(lavoro) {
@@ -269,13 +258,20 @@ impl TascabileApp {
         if let Some(e) = self.editor_mut() {
             e.ponte.chiudi();
         }
-        self.apertura_documento = Some(AperturaDocumento { esito, da, richiesta, inizio });
+        self.apertura_documento = Some(AperturaDocumento { esito, da, richiesta, inizio, percorso });
+        self.dice_ai_lavori_i_documenti_aperti();
     }
 
     /// Per le prove: un documento si sta aprendo.
     #[doc(hidden)]
     pub fn documento_in_apertura(&self) -> bool {
         self.apertura_documento.is_some()
+    }
+
+    /// Il file del telefono che si sta aprendo, se è uno: per i lavori sui file conta già come
+    /// aperto (revisione del 12/12, M4), così non si sposta mentre l'Editor lo legge.
+    pub(crate) fn documento_in_apertura_da_file(&self) -> Option<PathBuf> {
+        self.apertura_documento.as_ref().and_then(|a| a.percorso.clone())
     }
 
     /// A ogni passo: il documento che si apre, se è pronto, va avanti. Un testo nell'Editor; un
@@ -296,15 +292,10 @@ impl TascabileApp {
             }
         };
         let Some(a) = self.apertura_documento.take() else { return };
-        if esito.stesso_file {
-            diagnosi("apri con: lo stesso file è nelle cartelle del telefono, aperto da lì");
-        }
-        // Un recente ritrovato altrove: la voce vecchia se ne va, quella nuova arriva all'apertura.
+        // Un recente ritrovato altrove: la sua voce resta quella (la prossima volta si ricerca
+        // dai byte), e il file trovato non diventa il posto dove si salva.
         if esito.spostato {
             diagnosi("recenti: non era più al suo posto, ritrovato dall'impronta");
-            if let Richiesta::Recente(r) = &a.richiesta {
-                self.home.dimentica(&r.chiave);
-            }
         }
         if let (Some(impronta), Some(chiave)) = (esito.impronta, &dove.chiave) {
             self.home.segna_impronta(chiave, impronta);
@@ -344,6 +335,10 @@ impl TascabileApp {
                 let nome = dove.nome.as_str();
                 if tascabile_pdf::sembra_pdf(&byte) || tipo_da_nome(nome) == Tipo::Pdf {
                     self.apri_pdf(a.da, byte, nome, dove.chiave, a.inizio);
+                    // Ritrovato altrove: Salva non scrive nel posto di prima, fa una copia.
+                    if esito.spostato {
+                        self.pdf_ritrovato_altrove();
+                    }
                 } else if tipo_da_nome(nome) == Tipo::Foglio || (tipo_da_nome(nome) == Tipo::Altro && tascabile_foglio::sembra_foglio(&byte)) {
                     self.apri_foglio(a.da, byte, nome, dove.chiave, a.inizio);
                 } else {
@@ -442,5 +437,27 @@ impl TascabileApp {
                 .widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, tascabile_touch::t(APRO_DOCUMENTO)));
             ctx.request_repaint_after(Duration::from_millis(100));
         });
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    /// Giro di audit del 13/12, A4: `cerca_per_impronta` controlla l'impronta in una lettura e
+    /// rende solo il percorso; i byte si leggono dopo, in una seconda lettura. Fra le due
+    /// un'altra app può cambiare il file: i byte letti devono avere ancora quell'impronta,
+    /// altrimenti il recente non si apre.
+    #[test]
+    fn il_recente_ritrovato_si_apre_solo_se_i_byte_sono_ancora_quelli() {
+        let radice = crate::prova::cartella_di_prova("ritrovato-cambiato");
+        std::fs::create_dir_all(radice.join("Download")).unwrap();
+        std::fs::write(radice.join("Download/Verbale.docx"), b"il documento di prima").unwrap();
+        let r = Ritrova { radice: radice.clone(), impronta: ImprontaFile::di(b"il documento di prima") };
+        // Letto com'è: sono i byte dell'impronta.
+        assert_eq!(byte_del_ritrovato(&r, leggi_file).as_deref(), Some(&b"il documento di prima"[..]));
+        // Cambiato fra il controllo e la lettura: non si apre.
+        let cambiato = |_: &std::path::Path| Ok(b"un altro contenuto!!!".to_vec());
+        assert_eq!(byte_del_ritrovato(&r, cambiato), None);
     }
 }

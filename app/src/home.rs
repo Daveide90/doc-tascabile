@@ -1,24 +1,23 @@
-//! La Home del bozzetto 1: titolo e data, la ricerca, i filtri per tipo, i recenti col loro menu
-//! (Apri, Condividi, Togli dai recenti), le cartelle del telefono in griglia col numero di file, il
-//! pulsante «Nuovo» col suo foglio e l'icona delle Impostazioni. Toccando una cartella si apre la
-//! sua schermata: la barra alta col percorso e le voci, «..» compresa.
+//! La Home del bozzetto 1, la sezione «Inizio»: titolo e data, la ricerca, i filtri per tipo, i
+//! recenti col loro menu (Apri, Condividi, Togli dai recenti), le cartelle del telefono in griglia
+//! col numero di file, il pulsante «Nuovo» col suo foglio e l'icona delle Impostazioni. Toccando una
+//! cartella si apre la sezione «File» in quella cartella (`gestore`, piano del gestore dei file,
+//! compito 13): la navigazione delle cartelle è venuta via da qui.
 //!
-//! Il disco si legge solo quando serve (all'avvio, entrando in una cartella, tornando nella Home,
-//! quando l'app ritrova il fuoco), mai a ogni frame. Nella diagnosi solo misure: mai nomi di file
-//! o di cartelle, né quello che si cerca, che possono essere personali.
+//! Il disco si legge solo quando serve (all'avvio, tornando nella Home, quando l'app ritrova il
+//! fuoco), mai a ogni frame. Nella diagnosi solo misure: mai nomi di file o di cartelle, né quello
+//! che si cerca, che possono essere personali.
 
 use std::collections::HashSet;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use eframe::egui::{self, Color32, Frame, Margin, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
-use tascabile_files::{Ordine, Recente, Recenti, Scorciatoia, Tipo, Voce, elenca, elenca_tutto, nome_contiene, ordina, scorciatoie};
+use tascabile_files::{Recente, Recenti, Scorciatoia, Tipo, Voce, elenca, nome_contiene, scorciatoie};
 use tascabile_platform::diagnosi;
 use tascabile_touch::tema::{self, Carattere};
 use tascabile_touch::{
-    BarraAlta, CampoTesto, Chip, FoglioDalFondo, Menu, Peso, Pulsante, PulsanteIcona, PulsanteNuovo, SceltaMenu, Scheda, SchedaCartella, icone,
-    titoletto,
+    CampoTesto, Chip, FoglioDalFondo, Menu, Peso, Pulsante, PulsanteIcona, PulsanteNuovo, SceltaMenu, Scheda, SchedaCartella, icone, titoletto,
 };
 
 use tascabile_word::modelli::Modello;
@@ -40,28 +39,8 @@ pub const TROVATI_AL_MASSIMO: usize = 50;
 
 /// Il testo grigio della ricerca vuota.
 pub const CERCA: &str = "Cerca nei documenti";
-/// La ricerca dentro una cartella aperta (richiesta dell'autore, 3/11: «metti un pulsante cerca»).
-pub const CERCA_IN_CARTELLA: &str = "Cerca in questa cartella";
-pub const CERCA_PULSANTE: &str = "Cerca";
 /// «Rinomina» nei menu dei recenti e dei file (7/11).
 pub const RINOMINA: &str = "Rinomina";
-/// Le due viste di una cartella (richiesta dell'autore, 3/11: «fai decidere se voler visualizzare le cartelle
-/// con sotto cartelle oppure tutte insieme»).
-pub const VISTA_CARTELLE: &str = "Con le cartelle";
-pub const VISTA_TUTTI: &str = "Tutti i file";
-/// Il file della vista scelta, nella cartella dell'app.
-pub const FILE_VISTA: &str = "vista-cartelle";
-/// L'ordine dei file di una cartella (richiesta dell'autore del 10/11: «i file devono essere
-/// sortabili per ultima modifica, anzi deve essere il default»): la parola davanti, le due scelte
-/// e il file dove resta scritta, nella cartella dell'app.
-pub const ORDINA: &str = "Ordina per";
-pub const ORDINE_MODIFICA: &str = "Ultima modifica";
-pub const ORDINE_NOME: &str = "Nome";
-pub const FILE_ORDINE: &str = "ordine-file";
-/// I file al più nella vista «Tutti i file» e nella ricerca di una cartella.
-const TUTTI_AL_MASSIMO: usize = 2000;
-/// Mentre si leggono tutti i file di una cartella.
-pub(crate) const CERCO_I_DOCUMENTI: &str = "Cerco i documenti…";
 /// Gli avvisi brevi della Home stanno sopra il «Nuovo»: tanto dal fondo della zona libera (il
 /// pulsante è a 18 dp dal fondo, alto `tema::NUOVO`).
 pub const SOPRA_IL_NUOVO: f32 = tema::MARGINE_LARGO + tema::NUOVO;
@@ -130,14 +109,21 @@ pub fn si_apre(tipo: Tipo) -> bool {
 }
 
 /// Il tipo di file della voce di elenco.
-fn tipo_della_voce(tipo: Tipo) -> tascabile_touch::Tipo {
+pub(crate) fn tipo_della_voce(tipo: Tipo) -> tascabile_touch::Tipo {
     match tipo {
         Tipo::Documento => tascabile_touch::Tipo::Word,
         Tipo::Pdf => tascabile_touch::Tipo::Pdf,
         Tipo::Presentazione => tascabile_touch::Tipo::Slide,
         Tipo::Foglio => tascabile_touch::Tipo::Foglio,
         Tipo::Altro => tascabile_touch::Tipo::Altro,
+        Tipo::Archivio => tascabile_touch::Tipo::Archivio,
     }
+}
+
+/// Un file di questo tipo si vede nella sezione «File»: quelli che l'app apre, e gli archivi
+/// (piano del gestore dei file, compito 17), dove si guarda dentro.
+pub(crate) fn si_vede_nel_gestore(tipo: Tipo) -> bool {
+    si_apre(tipo) || tipo == Tipo::Archivio
 }
 
 /// «24 file», «1 file», «Nessun file»; «Non si legge» se la cartella non si è letta.
@@ -160,7 +146,7 @@ pub fn misura(byte: u64) -> String {
 }
 
 /// Secondi UTC di un istante del disco.
-fn secondi(t: SystemTime) -> u64 {
+pub(crate) fn secondi(t: SystemTime) -> u64 {
     t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -223,6 +209,8 @@ pub enum Azione {
     NuovoDaModello(Modello),
     /// «Scansiona» nel foglio di «Nuovo»: foto dei fogli in un PDF col testo (P8).
     Scansiona,
+    /// «Nascondi i dati personali» nel foglio di «Nuovo»: un testo incollato, per l'IA.
+    NascondiDati,
     /// Un documento toccato in una cartella o fra quelli trovati.
     ApriFile {
         percorso: PathBuf,
@@ -230,6 +218,10 @@ pub enum Azione {
     },
     ApriRecente(Recente),
     CondividiRecente(Recente),
+    /// Una scorciatoia della griglia toccata: la sezione «File» in quella cartella.
+    ApriCartella(PathBuf),
+    /// La freccia indietro della sezione «File» quando la strada fatta è finita: «Inizio».
+    Inizio,
     /// «Rinomina» nel menu di un recente o di un file: la chiave (un percorso, o l'URI di un
     /// documento arrivato da un'altra app, che non si rinomina) e il nome (7/11).
     Rinomina {
@@ -238,6 +230,16 @@ pub enum Azione {
     },
     ConcediAccesso,
     Impostazioni,
+    /// «Nuova cartella» in testa a una cartella della sezione «File»: il foglio col nome, per
+    /// crearla lì dentro (piano del gestore dei file, compito 14).
+    NuovaCartella(PathBuf),
+    /// Un lavoro sui file scelto nella sezione «File» (compito 14): copia, spostamento, cestino…
+    Lavoro(crate::gestore::lavori::Lavoro),
+    /// «Estrai qui» o «Estrai in…» di un archivio (compito 17): l'app chiede la password, se serve.
+    Estrai {
+        archivio: PathBuf,
+        dove: PathBuf,
+    },
     /// Il campo della ricerca toccato: prende la tastiera.
     Cerca,
     /// La X della ricerca: il campo va svuotato (e la tastiera, se è sua, lo deve sapere).
@@ -250,21 +252,13 @@ pub struct Contesto {
     pub tastiera: bool,
     /// Adesso, in secondi UTC: la data in testa e il «quando» dei recenti.
     pub adesso: u64,
-}
-
-/// La cartella aperta, letta quando ci si è entrati.
-struct Cartella {
-    percorso: PathBuf,
-    /// Il contenuto, oppure l'errore della lettura: mai un elenco a metà.
-    voci: io::Result<Vec<Voce>>,
-    /// Tutti i file anche delle sottocartelle, letti la prima volta che servono, su un thread
-    /// (una cartella grande fermava lo schermo per secondi: revisione del 3/11).
-    tutti: Option<Vec<Voce>>,
-    in_lettura: Option<std::sync::mpsc::Receiver<Vec<Voce>>>,
+    /// Il documento aperto adesso, se è un file: nella sezione «File» non si sposta né si
+    /// elimina (regola 5 del piano del gestore dei file).
+    pub aperto: Option<PathBuf>,
 }
 
 /// Che cosa si è toccato in una voce dei recenti.
-enum ToccoRecente {
+pub(crate) enum ToccoRecente {
     Apri,
     /// Il pulsante del menu, col suo posto.
     Menu(Rect),
@@ -282,18 +276,8 @@ pub struct Home {
     /// I file del primo livello di ogni scorciatoia (None se non si è letta), letti con
     /// `aggiorna`: il numero nelle schede e i file della ricerca.
     file: Vec<Option<Vec<Voce>>>,
-    cartella: Option<Cartella>,
-    /// Le cartelle aperte prima di quella sullo schermo: la freccia indietro ci torna.
-    storia: Vec<PathBuf>,
     ricerca: CampoTesto,
     filtro: Filtro,
-    /// Nella cartella aperta: tutti i file insieme invece delle sottocartelle, e la ricerca.
-    tutti_insieme: bool,
-    cerca_in_cartella: bool,
-    file_vista: PathBuf,
-    /// L'ordine dei file delle cartelle, e il file dove resta scritto.
-    ordine: Ordine,
-    file_ordine: PathBuf,
     /// «Vedi tutti» toccato: tutti i recenti invece dei primi quattro.
     tutti_i_recenti: bool,
     /// L'impronta dei byte appena letti di un documento che si sta aprendo (`apertura`): va nel
@@ -301,7 +285,7 @@ pub struct Home {
     impronte_lette: std::collections::HashMap<String, tascabile_files::ImprontaFile>,
     /// Il menu aperto di un recente: la sua chiave e dove sta l'angolo in alto a destra.
     menu: Option<(String, egui::Pos2)>,
-    /// Il menu di un file di una cartella: il percorso, il nome e l'angolo (7/11).
+    /// Il menu di un file trovato dalla ricerca: il percorso, il nome e l'angolo (7/11).
     menu_file: Option<(PathBuf, String, egui::Pos2)>,
     foglio_nuovo: FoglioDalFondo,
 }
@@ -318,15 +302,8 @@ impl Home {
             accesso,
             scorciatoie: Vec::new(),
             file: Vec::new(),
-            cartella: None,
-            storia: Vec::new(),
             ricerca: CampoTesto::new(),
             filtro: Filtro::Tutti,
-            tutti_insieme: std::fs::read_to_string(cartella_app.join(FILE_VISTA)).is_ok_and(|v| v.trim() == "tutti"),
-            cerca_in_cartella: false,
-            file_vista: cartella_app.join(FILE_VISTA),
-            ordine: std::fs::read_to_string(cartella_app.join(FILE_ORDINE)).map(|t| Ordine::da_testo(&t)).unwrap_or_default(),
-            file_ordine: cartella_app.join(FILE_ORDINE),
             tutti_i_recenti: false,
             impronte_lette: std::collections::HashMap::new(),
             menu: None,
@@ -362,9 +339,9 @@ impl Home {
         &self.ricerca
     }
 
-    /// Rilegge dal disco le scorciatoie e, con l'accesso ai file, i loro file e la cartella aperta:
-    /// tornando nella Home o nell'app può essere cambiato qualcosa. Le cartelle grandi sulla
-    /// memoria condivisa costano: solo con la Home sullo schermo.
+    /// Rilegge dal disco le scorciatoie e, con l'accesso ai file, i loro file: tornando nella Home o
+    /// nell'app può essere cambiato qualcosa. Le cartelle grandi sulla memoria condivisa costano:
+    /// solo con la Home sullo schermo.
     pub fn aggiorna(&mut self) {
         let inizio = Instant::now();
         self.scorciatoie = scorciatoie(&self.radice);
@@ -381,11 +358,6 @@ impl Home {
         if self.accesso {
             let n: usize = self.file.iter().flatten().map(Vec::len).sum();
             diagnosi(format!("home: {} scorciatoie lette, {n} file, in {:.0} ms", self.file.len(), inizio.elapsed().as_secs_f64() * 1000.0));
-        }
-        if self.accesso
-            && let Some(c) = self.cartella.take()
-        {
-            self.leggi(c.percorso);
         }
     }
 
@@ -457,134 +429,12 @@ impl Home {
 
     /// La scorciatoia più vicina che contiene `cartella`.
     fn scorciatoia_vicina(&self, cartella: &Path) -> Option<&Scorciatoia> {
-        self.scorciatoie.iter().filter(|s| cartella.starts_with(&s.percorso)).max_by_key(|s| s.percorso.components().count())
+        scorciatoia_vicina(&self.scorciatoie, cartella)
     }
 
-    /// Il nome di una cartella come lo mostra la Home: dalla scorciatoia più vicina
-    /// («Documents/Lavoro»), oppure dalla radice («Lavoro»; la radice stessa è «Memoria del
-    /// telefono»); fuori dalla radice, il percorso com'è.
+    /// Il nome di una cartella come lo mostra la Home (`nome_della_cartella`).
     fn nome_cartella(&self, cartella: &Path) -> String {
-        let unisci = |testa: &str, resto: &Path| {
-            let mut pezzi: Vec<String> = Vec::new();
-            if !testa.is_empty() {
-                pezzi.push(testa.to_string());
-            }
-            pezzi.extend(resto.components().map(|c| c.as_os_str().to_string_lossy().into_owned()));
-            pezzi.join("/")
-        };
-        if let Some(s) = self.scorciatoia_vicina(cartella)
-            && let Ok(resto) = cartella.strip_prefix(&s.percorso)
-        {
-            return unisci(&s.nome, resto);
-        }
-        match cartella.strip_prefix(&self.radice) {
-            Ok(resto) if resto.as_os_str().is_empty() => t(NOME_RADICE).to_string(),
-            Ok(resto) => unisci("", resto),
-            Err(_) => cartella.display().to_string(),
-        }
-    }
-
-    /// Apre `percorso` nella schermata della cartella, leggendolo dal disco; quella di prima va
-    /// nella storia, per la freccia indietro.
-    pub fn entra(&mut self, percorso: PathBuf) {
-        if let Some(c) = self.cartella.take() {
-            self.storia.push(c.percorso);
-        }
-        self.leggi(percorso);
-    }
-
-    /// Chiude la ricerca nella cartella e la svuota (il campo è lo stesso della Home).
-    fn chiudi_ricerca_in_cartella(&mut self) {
-        if std::mem::take(&mut self.cerca_in_cartella) {
-            let _ = self.ricerca.svuota();
-        }
-    }
-
-    /// La vista delle cartelle: tutti i file insieme o le sottocartelle; resta per le volte dopo.
-    fn scegli_vista(&mut self, tutti: bool) {
-        if self.tutti_insieme == tutti {
-            return;
-        }
-        self.tutti_insieme = tutti;
-        diagnosi(format!("cartella: vista {}", if tutti { "tutti i file" } else { "con le cartelle" }));
-        if let Err(e) = std::fs::write(&self.file_vista, if tutti { "tutti" } else { "cartelle" }) {
-            diagnosi(format!("cartella: vista non salvata ({:?})", e.kind()));
-        }
-    }
-
-    /// L'ordine dei file delle cartelle: i più recenti in cima o per nome; resta per le volte
-    /// dopo. La cartella aperta si rimette in ordine subito, anche coi file delle sottocartelle.
-    fn scegli_ordine(&mut self, ordine: Ordine) {
-        if self.ordine == ordine {
-            return;
-        }
-        self.ordine = ordine;
-        diagnosi(format!("cartella: ordine per {}", if ordine == Ordine::Nome { "nome" } else { "ultima modifica" }));
-        if let Err(e) = std::fs::write(&self.file_ordine, ordine.testo()) {
-            diagnosi(format!("cartella: ordine non salvato ({:?})", e.kind()));
-        }
-        if let Some(c) = self.cartella.as_mut() {
-            if let Ok(voci) = c.voci.as_mut() {
-                ordina(voci, ordine);
-            }
-            if let Some(tutti) = c.tutti.as_mut() {
-                ordina(tutti, ordine);
-            }
-        }
-    }
-
-    /// Legge `percorso` e lo mette sullo schermo, senza toccare la storia.
-    fn leggi(&mut self, percorso: PathBuf) {
-        let mut voci = elenca(&percorso);
-        if let Ok(v) = voci.as_mut() {
-            ordina(v, self.ordine);
-        }
-        match &voci {
-            Ok(v) => {
-                let cartelle = v.iter().filter(|v| v.cartella).count();
-                diagnosi(format!("cartella: {cartelle} cartelle e {} file", v.len() - cartelle));
-            }
-            Err(e) => diagnosi(format!("cartella: errore di lettura ({:?})", e.kind())),
-        }
-        self.cartella = Some(Cartella { percorso, voci, tutti: None, in_lettura: None });
-    }
-
-    /// Si può salire di una cartella: solo dentro la radice.
-    pub fn si_risale(&self) -> bool {
-        self.cartella.as_ref().is_some_and(|c| c.percorso != self.radice && c.percorso.starts_with(&self.radice))
-    }
-
-    /// «..»: la cartella che contiene quella aperta, mai sopra la radice.
-    pub fn su(&mut self) {
-        if !self.si_risale() {
-            return;
-        }
-        if let Some(su) = self.cartella.as_ref().and_then(|c| c.percorso.parent()).map(Path::to_path_buf) {
-            self.entra(su);
-        }
-    }
-
-    /// La freccia indietro della cartella: la cartella di prima, oppure la Home.
-    pub fn indietro_cartella(&mut self) {
-        self.cartella = None;
-        self.chiudi_ricerca_in_cartella();
-        if let Some(prima) = self.storia.pop() {
-            self.leggi(prima);
-        }
-    }
-
-    #[cfg(test)]
-    pub fn cartella_aperta(&self) -> Option<&Path> {
-        self.cartella.as_ref().map(|c| c.percorso.as_path())
-    }
-
-    /// Il contenuto della cartella aperta (vuoto se non ce n'è una), o l'errore della lettura.
-    #[cfg(test)]
-    pub fn voci(&self) -> Result<&[Voce], &io::Error> {
-        match &self.cartella {
-            Some(c) => c.voci.as_deref(),
-            None => Ok(&[]),
-        }
+        nome_della_cartella(&self.radice, &self.scorciatoie, cartella)
     }
 
     /// C'è un filtro: del testo cercato o un chip diverso da «Tutti».
@@ -598,19 +448,9 @@ impl Home {
         self.menu.take().is_some() || self.menu_file.take().is_some() || self.foglio_nuovo.indietro()
     }
 
-    /// Indietro di Android, dopo la tastiera: la cartella di prima (o la Home), poi via il filtro.
-    /// Falso se nella Home non c'era niente da chiudere: l'app va in secondo piano.
+    /// Indietro di Android, dopo la tastiera: via il filtro. Falso se nella Home non c'era niente
+    /// da chiudere: l'app va in secondo piano.
     pub fn indietro(&mut self) -> bool {
-        if self.cerca_in_cartella {
-            diagnosi("indietro: ricerca nella cartella chiusa");
-            self.chiudi_ricerca_in_cartella();
-            return true;
-        }
-        if self.cartella.is_some() {
-            diagnosi("indietro: cartella di prima");
-            self.indietro_cartella();
-            return true;
-        }
         if self.filtro_attivo() {
             diagnosi("indietro: ricerca svuotata");
             // Qui la tastiera è già chiusa e il campo non ha il fuoco: niente da dirle.
@@ -621,39 +461,71 @@ impl Home {
         false
     }
 
-    /// Disegna la Home, o la cartella aperta.
+    /// Disegna la Home.
     pub fn mostra(&mut self, ui: &mut Ui, c: &Contesto) -> Option<Azione> {
         let mut azione = None;
-        if self.cartella.is_some() {
-            self.mostra_cartella(ui, c, &mut azione);
-        } else {
-            self.mostra_principale(ui, c, &mut azione);
-        }
+        self.mostra_principale(ui, c, &mut azione);
         if let Some(a) = self.mostra_foglio_nuovo(ui.ctx()) {
             azione = Some(a);
         }
         if let Some(a) = self.mostra_menu(ui.ctx()) {
             azione = Some(a);
         }
-        if let Some(a) = self.mostra_menu_file(ui.ctx()) {
+        if let Some(a) = crate::gestore::mostra_menu_file(ui.ctx(), &mut self.menu_file) {
             azione = Some(a);
         }
         azione
     }
 
-    /// Un file rinominato dall'app (7/11): il suo recente passa al nome nuovo, allo stesso posto,
-    /// e la cartella aperta si rilegge.
+    /// Un file rinominato dall'app (7/11): il suo recente passa al nome nuovo, allo stesso posto, e
+    /// i file delle scorciatoie si rileggono. Una cartella rinominata porta con sé i recenti dei
+    /// file che ha dentro (compito 14 del piano del gestore dei file).
     pub fn rinominato(&mut self, vecchio: &str, nuovo: &Path) {
-        let nome = nuovo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if let Some(chiave) = nuovo.to_str() {
-            self.recenti.rinomina(vecchio, chiave, &nome);
+        self.spostati(&[(PathBuf::from(vecchio), nuovo.to_path_buf())]);
+        self.aggiorna();
+    }
+
+    /// Voci spostate o rinominate, come coppie «da dove, dove adesso» (un file, o una cartella con
+    /// tutto quello che ha dentro): i recenti che stavano lì prendono il posto nuovo, e il nome del
+    /// file dove sono adesso (regola 3 del piano del gestore dei file). Si riscrivono una volta.
+    /// Gli URI non sono file del telefono: restano.
+    pub fn spostati(&mut self, coppie: &[(PathBuf, PathBuf)]) {
+        let mut seguono = 0;
+        for (da, a) in coppie {
+            let chiavi: Vec<String> =
+                self.recenti.voci().iter().filter(|r| !e_uri(&r.chiave) && Path::new(&r.chiave).starts_with(da)).map(|r| r.chiave.clone()).collect();
+            for vecchia in chiavi {
+                let Ok(resto) = Path::new(&vecchia).strip_prefix(da) else { continue };
+                let nuovo = if resto.as_os_str().is_empty() { a.clone() } else { a.join(resto) };
+                let (Some(chiave), Some(nome)) = (nuovo.to_str(), nuovo.file_name()) else { continue };
+                self.recenti.rinomina(&vecchia, chiave, &nome.to_string_lossy());
+                seguono += 1;
+            }
+        }
+        if seguono > 0 {
+            diagnosi(format!("recenti: {seguono} seguono lo spostamento"));
             self.salva_recenti();
         }
-        if let Some(c) = &self.cartella {
-            let percorso = c.percorso.clone();
-            self.leggi(percorso);
+    }
+
+    /// Voci buttate nel cestino (file o cartelle): i loro recenti se ne vanno, anche quelli dei
+    /// file dentro una cartella buttata (regola 3).
+    pub fn tolti(&mut self, voci: &[PathBuf]) {
+        let chiavi: Vec<String> = self
+            .recenti
+            .voci()
+            .iter()
+            .filter(|r| !e_uri(&r.chiave) && voci.iter().any(|v| Path::new(&r.chiave).starts_with(v)))
+            .map(|r| r.chiave.clone())
+            .collect();
+        if chiavi.is_empty() {
+            return;
         }
-        self.aggiorna();
+        for c in &chiavi {
+            self.recenti.togli(c);
+        }
+        diagnosi(format!("recenti: {} tolti col cestino", chiavi.len()));
+        self.salva_recenti();
     }
 
     fn mostra_principale(&mut self, ui: &mut Ui, c: &Contesto, azione: &mut Option<Azione>) {
@@ -714,8 +586,7 @@ impl Home {
             ui.add_space(tema::NUOVO + tema::MARGINE_LARGO + 24.0);
         });
         if let Some(cartella) = vai {
-            self.storia.clear();
-            self.entra(cartella);
+            *azione = Some(Azione::ApriCartella(cartella));
         }
         if !c.tastiera && PulsanteNuovo::new("Nuovo").mostra(ui, zona).clicked() {
             diagnosi("nuovo: foglio aperto");
@@ -857,222 +728,15 @@ impl Home {
             }
             if altri > 0 {
                 ui.add_space(8.0);
-                let testo = format!("E altri {altri}: scrivi qualche lettera in più per trovarli.");
+                let testo = tascabile_touch::tf!("E altri {}: scrivi qualche lettera in più per trovarli.", altri);
                 con_margini(ui, tema::MARGINE_TITOLO, |ui| ui.label(RichText::new(testo).color(tema::matita())));
             }
         }
     }
 
-    /// La schermata della cartella aperta: la barra alta col percorso e il Cerca; la ricerca, se è
-    /// aperta; le due viste («Con le cartelle»: «..», le sottocartelle e i file; «Tutti i file»:
-    /// anche quelli delle sottocartelle, i più recenti prima). Solo i file che l'app apre.
-    fn mostra_cartella(&mut self, ui: &mut Ui, c: &Contesto, azione: &mut Option<Azione>) {
-        let (tutti_insieme, ordine) = (self.tutti_insieme, self.ordine);
-        let cercato = if self.cerca_in_cartella { self.ricerca.testo().trim().to_string() } else { String::new() };
-        // Tutti i file della cartella, letti la prima volta che servono (vista o ricerca), su un
-        // thread; intanto «Cerco i documenti…».
-        if (tutti_insieme || !cercato.is_empty())
-            && let Some(c) = self.cartella.as_mut()
-            && c.tutti.is_none()
-        {
-            match &c.in_lettura {
-                None => {
-                    let (manda, arriva) = std::sync::mpsc::channel();
-                    let percorso = c.percorso.clone();
-                    let lavoro = move || {
-                        let _ = manda.send(elenca_tutto(&percorso, TUTTI_AL_MASSIMO, |v| si_apre(v.tipo)));
-                    };
-                    if std::thread::Builder::new().name("cartella-tutti".into()).spawn(lavoro).is_err() {
-                        let mut tutti = elenca_tutto(&c.percorso, TUTTI_AL_MASSIMO, |v| si_apre(v.tipo));
-                        ordina(&mut tutti, ordine);
-                        c.tutti = Some(tutti);
-                    } else {
-                        c.in_lettura = Some(arriva);
-                    }
-                }
-                Some(arriva) => match arriva.try_recv() {
-                    Ok(mut tutti) => {
-                        diagnosi(format!("cartella: {} file con le sottocartelle", tutti.len()));
-                        // Arrivano dal più recente: per nome, se è l'ordine scelto.
-                        ordina(&mut tutti, ordine);
-                        c.tutti = Some(tutti);
-                        c.in_lettura = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        c.tutti = Some(Vec::new());
-                        c.in_lettura = None;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                },
-            }
-            if c.tutti.is_none() {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-            }
-        }
-        let Some(cartella) = &self.cartella else { return };
-        let oggi = Locale::da_utc(c.adesso);
-        let titolo = self.nome_cartella(&cartella.percorso);
-        let sotto = conteggio(&cartella.voci);
-        let sopra = cartella.percorso.parent().map(|p| self.nome_cartella(p)).unwrap_or_default();
-        let si_risale = self.si_risale();
-        let (mut indietro, mut su, mut vai, mut vista, mut cerca) = (false, false, None, None, false);
-        let mut ordine_scelto = None;
-        let mut menu_file = None;
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let barra = BarraAlta::nome_proprio(&titolo)
-            .indietro("Indietro")
-            .sottotitolo(&sotto)
-            .azione(PulsanteIcona::new(icone::SEARCH, CERCA_PULSANTE))
-            .mostra(ui);
-        indietro |= barra.indietro;
-        cerca |= barra.azione.is_some();
-        if self.cerca_in_cartella {
-            ui.add_space(8.0);
-            con_margini(ui, tema::MARGINE_LARGO, |ui| {
-                let r = self.ricerca.mostra_ricerca(ui, CERCA_IN_CARTELLA);
-                if r.svuota {
-                    *azione = Some(Azione::SvuotaRicerca);
-                } else if r.campo.clicked() {
-                    *azione = Some(Azione::Cerca);
-                }
-            });
-        }
-        ui.add_space(10.0);
-        con_margini(ui, tema::MARGINE_LARGO, |ui| {
-            ui.spacing_mut().interact_size.y = tema::CHIP;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = tema::SPAZIO;
-                if ui.add(Chip::new(VISTA_CARTELLE).acceso(!tutti_insieme)).clicked() {
-                    vista = Some(false);
-                }
-                if ui.add(Chip::new(VISTA_TUTTI).acceso(tutti_insieme)).clicked() {
-                    vista = Some(true);
-                }
-            });
-            // L'ordine dei file: dal modificato più di recente (com'è la prima volta) o per nome.
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = tema::SPAZIO;
-                ui.label(RichText::new(t(ORDINA)).font(Carattere::Testo.font(ui.ctx(), 13.0)).color(tema::matita()));
-                for (nome, o) in [(ORDINE_MODIFICA, Ordine::Modifica), (ORDINE_NOME, Ordine::Nome)] {
-                    if ui.add(Chip::new(nome).acceso(ordine == o)).clicked() {
-                        ordine_scelto = Some(o);
-                    }
-                }
-            });
-        });
-        ui.add_space(6.0);
-        let id = egui::Id::new("cartella").with(&cartella.percorso).with(tutti_insieme);
-        ScrollArea::vertical().id_salt(id).scroll_source(egui::scroll_area::ScrollSource::ALL).auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            ui.add_space(4.0);
-            con_margini(ui, tema::MARGINE, |ui| {
-                Scheda::new().show(ui, |ui| {
-                    // La ricerca, o tutti i file insieme: con la sottocartella dove stanno.
-                    if !cercato.is_empty() || tutti_insieme {
-                        let Some(tutti) = cartella.tutti.as_deref() else {
-                            Frame::NONE
-                                .inner_margin(Margin::same(18))
-                                .show(ui, |ui| ui.label(RichText::new(t(CERCO_I_DOCUMENTI)).color(tema::matita())));
-                            return;
-                        };
-                        let trovati: Vec<&Voce> = tutti.iter().filter(|v| cercato.is_empty() || nome_contiene(&v.nome, &cercato)).collect();
-                        if trovati.is_empty() {
-                            let testo = if cercato.is_empty() { "Nessun documento qui." } else { "Nessun documento trovato." };
-                            Frame::NONE.inner_margin(Margin::same(18)).show(ui, |ui| ui.label(RichText::new(testo).color(tema::matita())));
-                        }
-                        for (i, v) in trovati.iter().enumerate() {
-                            let dove = dove_nella_cartella(&cartella.percorso, v, &oggi);
-                            let etichetta = etichetta_menu_file(&v.nome);
-                            let voce = tascabile_touch::Voce::nome_proprio(tipo_della_voce(v.tipo), &v.nome)
-                                .dove(icone::SCHEDULE, &dove)
-                                .menu(&etichetta)
-                                .ultima(i + 1 == trovati.len());
-                            match voce_file_se_visibile(ui, voce) {
-                                Some(ToccoRecente::Apri) => *azione = Some(Azione::ApriFile { percorso: v.percorso.clone(), nome: v.nome.clone() }),
-                                Some(ToccoRecente::Menu(r)) => menu_file = Some((v.percorso.clone(), v.nome.clone(), r.right_top())),
-                                None => {}
-                            }
-                        }
-                        return;
-                    }
-                    let voci: Vec<&Voce> = cartella.voci.as_deref().unwrap_or(&[]).iter().filter(|v| v.cartella || si_apre(v.tipo)).collect();
-                    if si_risale {
-                        let voce = tascabile_touch::Voce::new(tascabile_touch::Tipo::Cartella, "..").icona(icone::ARROW_UPWARD).sotto(&sopra);
-                        su = voce.ultima(voci.is_empty() && cartella.voci.is_ok()).mostra(ui).aperta();
-                    }
-                    match &cartella.voci {
-                        Err(e) => {
-                            let testo = format!("Non riesco a leggere questa cartella ({:?}).", e.kind());
-                            Frame::NONE.inner_margin(Margin::same(18)).show(ui, |ui| ui.colored_label(tema::rosso(), testo));
-                        }
-                        Ok(_) if voci.is_empty() => {
-                            Frame::NONE
-                                .inner_margin(Margin::same(18))
-                                .show(ui, |ui| ui.label(RichText::new(t("Cartella vuota.")).color(tema::matita())));
-                        }
-                        Ok(_) => {
-                            for (i, v) in voci.iter().enumerate() {
-                                let ultima = i + 1 == voci.len();
-                                if v.cartella {
-                                    let voce = tascabile_touch::Voce::nome_proprio(tascabile_touch::Tipo::Cartella, &v.nome).ultima(ultima);
-                                    if mostra_se_visibile(ui, voce) {
-                                        vai = Some(v.percorso.clone());
-                                    }
-                                    continue;
-                                }
-                                let dove = dove_del_file(v, &oggi);
-                                let etichetta = etichetta_menu_file(&v.nome);
-                                let voce = tascabile_touch::Voce::nome_proprio(tipo_della_voce(v.tipo), &v.nome)
-                                    .dove(icone::SCHEDULE, &dove)
-                                    .menu(&etichetta)
-                                    .ultima(ultima);
-                                match voce_file_se_visibile(ui, voce) {
-                                    Some(ToccoRecente::Apri) => {
-                                        *azione = Some(Azione::ApriFile { percorso: v.percorso.clone(), nome: v.nome.clone() })
-                                    }
-                                    Some(ToccoRecente::Menu(r)) => menu_file = Some((v.percorso.clone(), v.nome.clone(), r.right_top())),
-                                    None => {}
-                                }
-                            }
-                        }
-                    }
-                });
-            });
-            ui.add_space(24.0);
-        });
-        if menu_file.is_some() {
-            self.menu_file = menu_file;
-        }
-        if let Some(t) = vista {
-            self.scegli_vista(t);
-        }
-        if let Some(o) = ordine_scelto {
-            self.scegli_ordine(o);
-        }
-        if cerca {
-            if self.cerca_in_cartella {
-                self.chiudi_ricerca_in_cartella();
-            } else {
-                diagnosi("cartella: ricerca aperta");
-                let _ = self.ricerca.svuota();
-                self.cerca_in_cartella = true;
-                *azione = Some(Azione::Cerca);
-            }
-        }
-        if indietro {
-            self.indietro_cartella();
-        } else if su {
-            self.chiudi_ricerca_in_cartella();
-            self.su();
-        } else if let Some(p) = vai {
-            self.chiudi_ricerca_in_cartella();
-            self.entra(p);
-        }
-    }
-
     /// Il foglio di «Nuovo»: prima «Scansiona» (i PDF vengono prima, scelta dell'autore del 3/11), poi
-    /// «Documento vuoto» e i modelli (Verbale, Relazione, Lettera, Lezione).
+    /// «Documento vuoto» e i modelli (Verbale, Relazione, Lettera, Lezione), in fondo «Nascondi i
+    /// dati personali».
     fn mostra_foglio_nuovo(&mut self, ctx: &egui::Context) -> Option<Azione> {
         let scelto = self.foglio_nuovo.mostra(ctx, "Nuovo", |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1086,44 +750,32 @@ impl Home {
             if tascabile_touch::Voce::new(tascabile_touch::Tipo::Word, DOCUMENTO_VUOTO).sotto("Un documento Word vuoto").mostra(ui).aperta() {
                 return Some(Azione::Nuovo);
             }
-            let ultimo = Modello::TUTTI.len() - 1;
-            for (i, m) in Modello::TUTTI.into_iter().enumerate() {
+            for m in Modello::TUTTI {
                 let icona = match m {
                     Modello::Verbale => icone::GROUPS,
                     Modello::Relazione => icone::ASSIGNMENT,
                     Modello::Lettera => icone::MAIL,
                     Modello::Lezione => icone::SCHOOL,
                 };
-                if tascabile_touch::Voce::new(tascabile_touch::Tipo::Word, m.nome())
-                    .icona(icona)
-                    .sotto(m.sotto())
-                    .ultima(i == ultimo)
-                    .mostra(ui)
-                    .aperta()
-                {
+                if tascabile_touch::Voce::new(tascabile_touch::Tipo::Word, m.nome()).icona(icona).sotto(m.sotto()).ultima(false).mostra(ui).aperta() {
                     return Some(Azione::NuovoDaModello(m));
                 }
+            }
+            // «Nascondi i dati personali», da un testo incollato (piano del 11/12/2026).
+            if tascabile_touch::Voce::new(tascabile_touch::Tipo::Cartella, crate::pseudonimi::NASCONDI)
+                .icona(icone::VISIBILITY_OFF)
+                .sotto(crate::pseudonimi::PER_L_IA)
+                .ultima(true)
+                .mostra(ui)
+                .aperta()
+            {
+                return Some(Azione::NascondiDati);
             }
             None
         });
         let azione = scelto.flatten()?;
         self.foglio_nuovo.chiudi();
         Some(azione)
-    }
-
-    /// Il menu di un file di una cartella, se è aperto: Apri, Rinomina.
-    fn mostra_menu_file(&mut self, ctx: &egui::Context) -> Option<Azione> {
-        let (percorso, nome, angolo) = self.menu_file.clone()?;
-        let scelta = Menu::new(egui::Id::new("menu_file"))
-            .primo(icone::FILE_OPEN, "Apri")
-            .voce(icone::DRIVE_FILE_RENAME_OUTLINE, RINOMINA)
-            .mostra(ctx, angolo)?;
-        self.menu_file = None;
-        match scelta {
-            SceltaMenu::Voce(0) => Some(Azione::ApriFile { percorso, nome }),
-            SceltaMenu::Voce(1) => Some(Azione::Rinomina { chiave: percorso.to_string_lossy().into_owned(), nome }),
-            _ => None,
-        }
     }
 
     /// Il menu di un recente, se è aperto: Apri, Condividi, Rinomina, Togli dai recenti.
@@ -1151,15 +803,44 @@ impl Home {
     }
 }
 
+/// La scorciatoia più vicina che contiene `cartella`.
+fn scorciatoia_vicina<'a>(scorciatoie: &'a [Scorciatoia], cartella: &Path) -> Option<&'a Scorciatoia> {
+    scorciatoie.iter().filter(|s| cartella.starts_with(&s.percorso)).max_by_key(|s| s.percorso.components().count())
+}
+
+/// Il nome di una cartella come lo mostrano la Home e la sezione «File»: dalla scorciatoia più
+/// vicina («Documents/Lavoro»), oppure dalla radice («Lavoro»; la radice stessa è «Memoria del
+/// telefono»); fuori dalla radice, il percorso com'è.
+pub(crate) fn nome_della_cartella(radice: &Path, scorciatoie: &[Scorciatoia], cartella: &Path) -> String {
+    let unisci = |testa: &str, resto: &Path| {
+        let mut pezzi: Vec<String> = Vec::new();
+        if !testa.is_empty() {
+            pezzi.push(testa.to_string());
+        }
+        pezzi.extend(resto.components().map(|c| c.as_os_str().to_string_lossy().into_owned()));
+        pezzi.join("/")
+    };
+    if let Some(s) = scorciatoia_vicina(scorciatoie, cartella)
+        && let Ok(resto) = cartella.strip_prefix(&s.percorso)
+    {
+        return unisci(&s.nome, resto);
+    }
+    match cartella.strip_prefix(radice) {
+        Ok(resto) if resto.as_os_str().is_empty() => t(NOME_RADICE).to_string(),
+        Ok(resto) => unisci("", resto),
+        Err(_) => cartella.display().to_string(),
+    }
+}
+
 /// Il contenuto con `margine` dp a destra e a sinistra.
-fn con_margini<R>(ui: &mut Ui, margine: f32, contenuto: impl FnOnce(&mut Ui) -> R) -> R {
+pub(crate) fn con_margini<R>(ui: &mut Ui, margine: f32, contenuto: impl FnOnce(&mut Ui) -> R) -> R {
     let m = margine as i8;
     Frame::NONE.inner_margin(Margin { left: m, right: m, top: 0, bottom: 0 }).show(ui, contenuto).inner
 }
 
 /// Una riga di un file col menu ⋮ (Apri, Rinomina), se si vede; altrimenti solo il suo posto:
 /// che cosa si è toccato.
-fn voce_file_se_visibile(ui: &mut Ui, voce: tascabile_touch::Voce<'_>) -> Option<ToccoRecente> {
+pub(crate) fn voce_file_se_visibile(ui: &mut Ui, voce: tascabile_touch::Voce<'_>) -> Option<ToccoRecente> {
     let posto = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), tema::VOCE));
     if !ui.is_rect_visible(posto) {
         ui.allocate_space(posto.size());
@@ -1170,17 +851,6 @@ fn voce_file_se_visibile(ui: &mut Ui, voce: tascabile_touch::Voce<'_>) -> Option
         return risposta.menu.map(|m| ToccoRecente::Menu(m.rect));
     }
     risposta.aperta().then_some(ToccoRecente::Apri)
-}
-
-/// Una voce di elenco, se si vede; altrimenti solo il suo posto (una cartella con mille file non
-/// si misura tutta a ogni frame). Vero se è stata toccata.
-fn mostra_se_visibile(ui: &mut Ui, voce: tascabile_touch::Voce<'_>) -> bool {
-    let posto = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), tema::VOCE));
-    if !ui.is_rect_visible(posto) {
-        ui.allocate_space(posto.size());
-        return false;
-    }
-    voce.mostra(ui).aperta()
 }
 
 /// La riga sotto il nome di un recente: da dove, quando e, per un PDF, quante pagine («da
@@ -1206,43 +876,6 @@ fn voce_recente(ui: &mut Ui, r: &Recente, icona: &str, dove: &str, ultima: bool)
         return risposta.menu.map(|m| ToccoRecente::Menu(m.rect));
     }
     risposta.aperta().then_some(ToccoRecente::Apri)
-}
-
-/// «21 ottobre · 24 KB».
-/// La riga sotto un file nella vista «Tutti i file» o nella ricerca di una cartella: la
-/// sottocartella dove sta (se non è quella aperta), la data, la misura.
-fn dove_nella_cartella(cartella: &Path, v: &Voce, oggi: &Locale) -> String {
-    let sotto = v.percorso.parent().and_then(|p| p.strip_prefix(cartella).ok()).map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.is_empty());
-    match sotto {
-        Some(s) => format!("{s} · {}", dove_del_file(v, oggi)),
-        None => dove_del_file(v, oggi),
-    }
-}
-
-fn dove_del_file(v: &Voce, oggi: &Locale) -> String {
-    let data = v.modificato.map(|t| quando::quando(&Locale::da_utc(secondi(t)), oggi));
-    let mut pezzi: Vec<String> = Vec::new();
-    pezzi.extend(data);
-    pezzi.push(misura(v.byte));
-    pezzi.join(" · ")
-}
-
-/// Il sottotitolo della barra di una cartella: «2 cartelle · 12 file», «Vuota», «Non si legge».
-fn conteggio(voci: &io::Result<Vec<Voce>>) -> String {
-    let Ok(voci) = voci else { return t("Non si legge").to_string() };
-    let cartelle = voci.iter().filter(|v| v.cartella).count();
-    // Solo i file che l'app apre: gli altri non si vedono.
-    let file = voci.iter().filter(|v| !v.cartella && si_apre(v.tipo)).count();
-    let mut pezzi = Vec::new();
-    match cartelle {
-        0 => {}
-        1 => pezzi.push(t("1 cartella").to_string()),
-        n => pezzi.push(tascabile_touch::tf!("{} cartelle", n)),
-    }
-    if file > 0 {
-        pezzi.push(tascabile_touch::tf!("{} file", file));
-    }
-    if pezzi.is_empty() { t("Vuota").to_string() } else { pezzi.join(" · ") }
 }
 
 /// La testa della Home: «Doc Tascabile.» in Fraunces con «Doc» e il punto in blu, sotto la data;
@@ -1276,7 +909,7 @@ fn testa(ui: &mut Ui, data: &str) -> bool {
 }
 
 /// Il riquadro che chiede l'accesso a tutti i file, sotto la testa.
-fn riquadro_accesso(ui: &mut Ui, azione: &mut Option<Azione>) {
+pub(crate) fn riquadro_accesso(ui: &mut Ui, azione: &mut Option<Azione>) {
     ui.add_space(12.0);
     con_margini(ui, tema::MARGINE, |ui| {
         Scheda::new().margine(Margin::same(18)).show(ui, |ui| {
@@ -1487,109 +1120,58 @@ mod test {
         assert!(!passa("Lezione.pptx", Tipo::Presentazione, "verbale", Filtro::Tutti));
     }
 
+    /// Piano del gestore dei file, compiti 14 e 16 (regola 3): una cartella rinominata o spostata
+    /// porta con sé i recenti dei file che ha dentro, a ogni livello; un file spostato il suo.
+    /// Quelli che stanno altrove, o in una cartella che comincia con lo stesso nome, restano.
+    /// Buttati nel cestino, i recenti se ne vanno, anche quelli dentro una cartella buttata.
     #[test]
-    fn le_misure_e_le_righe_della_cartella() {
-        assert_eq!(misura(512), "512 byte");
-        assert_eq!(misura(24 * 1024), "24 KB");
-        assert_eq!(misura(1_300_000), "1,2 MB");
-        let voce = |nome: &str, cartella: bool| Voce {
-            nome: nome.into(),
-            percorso: PathBuf::from(nome),
-            cartella,
-            tipo: if cartella { Tipo::Altro } else { tascabile_files::tipo_da_nome(nome) },
-            modificato: None,
-            byte: 2048,
-        };
-        assert_eq!(conteggio(&Ok(vec![])), "Vuota");
-        assert_eq!(conteggio(&Ok(vec![voce("Lavoro", true)])), "1 cartella");
-        assert_eq!(conteggio(&Ok(vec![voce("A", true), voce("B", true), voce("c.docx", false)])), "2 cartelle · 1 file");
-        assert_eq!(conteggio(&Err(io::Error::from(io::ErrorKind::NotFound))), "Non si legge");
-        let oggi = Locale { anno: 2026, mese: 10, giorno: 24, ora: 10, minuti: 0 };
-        assert_eq!(dove_del_file(&voce("c.docx", false), &oggi), "2 KB");
-        assert_eq!(dove_del_file(&voce("b.pdf", false), &oggi), "2 KB");
-        assert_eq!(dove_del_file(&voce("c.pptx", false), &oggi), "2 KB");
-        assert!(si_apre(Tipo::Documento) && si_apre(Tipo::Pdf) && si_apre(Tipo::Presentazione));
-        assert!(!si_apre(Tipo::Altro));
-    }
-
-    #[test]
-    fn un_file_di_una_sottocartella_dice_dove_sta() {
-        let oggi = Locale::da_utc(0);
-        let v = |p: &str| Voce {
-            nome: "R.docx".into(),
-            percorso: PathBuf::from(p),
-            cartella: false,
-            tipo: Tipo::Documento,
-            byte: 2048,
-            modificato: None,
-        };
-        assert_eq!(dove_nella_cartella(Path::new("/r/Download"), &v("/r/Download/Lavoro/Turni/R.docx"), &oggi), "Lavoro/Turni · 2 KB");
-        assert_eq!(dove_nella_cartella(Path::new("/r/Download"), &v("/r/Download/R.docx"), &oggi), "2 KB");
-    }
-
-    #[test]
-    fn il_navigatore_entra_e_risale_fino_alla_radice() {
-        let (radice, app) = radice_di_prova("home-navigatore");
-        std::fs::write(radice.join("Download/Verbale.docx"), b"x").unwrap();
+    fn i_recenti_seguono_le_cartelle_e_i_file_spostati() {
+        let (radice, app) = radice_di_prova("home-recenti-spostati");
+        tascabile_platform::ascolta_diagnosi();
         let mut home = Home::nuova(radice.clone(), &app, true);
-        assert_eq!(home.cartella_aperta(), None);
-        home.entra(radice.join("Documents/Tascabile"));
-        assert_eq!(home.cartella_aperta(), Some(radice.join("Documents/Tascabile").as_path()));
-        assert!(home.si_risale());
-        home.su();
-        assert_eq!(home.cartella_aperta(), Some(radice.join("Documents").as_path()));
-        home.su();
-        assert_eq!(home.cartella_aperta(), Some(radice.as_path()));
-        // Sopra la radice non si va: sul telefono /storage/emulated non si legge.
-        assert!(!home.si_risale());
-        home.su();
-        assert_eq!(home.cartella_aperta(), Some(radice.as_path()));
-        let nomi: Vec<String> = home.voci().unwrap().iter().map(|v| v.nome.clone()).collect();
-        assert_eq!(nomi, ["Documents", "Download"]);
-        // La freccia indietro ripercorre la strada fatta, poi torna alla Home.
-        home.indietro_cartella();
-        assert_eq!(home.cartella_aperta(), Some(radice.join("Documents").as_path()));
-        home.indietro_cartella();
-        assert_eq!(home.cartella_aperta(), Some(radice.join("Documents/Tascabile").as_path()));
-        home.indietro_cartella();
-        assert_eq!(home.cartella_aperta(), None);
+        let r = |p: &str| radice.join(p).to_string_lossy().into_owned();
+        for p in ["Download/Lavoro/Turni.docx", "Download/Lavoro/Ottobre/Verbale.pdf", "Download/Lavoro 2/Altro.docx", "Download/Solo.docx"] {
+            home.ricorda(recente(&r(p), p.rsplit('/').next().unwrap()));
+        }
+        home.ricorda(recente("content://com.whatsapp.provider.media/item/7", "Lavoro.docx"));
+        home.spostati(&[
+            (radice.join("Download/Lavoro"), radice.join("Documents/Ferie")),
+            (radice.join("Download/Solo.docx"), radice.join("Documents/Solo (2).docx")),
+        ]);
+        let chiavi = |home: &Home| {
+            let mut c: Vec<String> = home.recenti().iter().map(|r| r.chiave.clone()).collect();
+            c.sort();
+            c
+        };
+        let mut attese = vec![
+            r("Documents/Ferie/Turni.docx"),
+            r("Documents/Ferie/Ottobre/Verbale.pdf"),
+            r("Download/Lavoro 2/Altro.docx"),
+            r("Documents/Solo (2).docx"),
+            "content://com.whatsapp.provider.media/item/7".to_string(),
+        ];
+        attese.sort();
+        assert_eq!(chiavi(&home), attese);
+        let solo = home.recenti().iter().find(|x| x.chiave == r("Documents/Solo (2).docx")).unwrap();
+        assert_eq!(solo.nome, "Solo (2).docx");
+        // Scritti su disco: un'altra Home li ritrova così.
+        assert_eq!(chiavi(&Home::nuova(radice.clone(), &app, true)), attese);
+        home.tolti(&[radice.join("Documents/Ferie")]);
+        assert_eq!(home.recenti().len(), 3);
+        assert!(home.recenti().iter().all(|x| !x.chiave.contains("Ferie")));
+        let d = tascabile_platform::righe_ascoltate();
+        assert!(d.contains("recenti: 3 seguono lo spostamento\n"), "{d}");
+        assert!(d.contains("recenti: 2 tolti col cestino\n"), "{d}");
+        assert!(!d.contains("Ferie") && !d.contains("Turni"), "{d}");
     }
 
     #[test]
-    fn la_cartella_nella_diagnosi_senza_nomi() {
-        let (radice, app) = radice_di_prova("home-diagnosi");
-        let zanzibar = radice.join("Download/Zanzibar");
-        std::fs::create_dir_all(&zanzibar).unwrap();
-        for nome in ["Kilimangiaro.docx", "Timbuctù.pdf"] {
-            std::fs::write(zanzibar.join(nome), b"x").unwrap();
-        }
-        std::fs::create_dir(zanzibar.join("Sotto Zanzibar")).unwrap();
-        let mut home = Home::nuova(radice, &app, true);
-        home.entra(zanzibar.clone());
-        // Sparita fra l'elenco e il tocco: l'errore, mai un elenco a metà.
-        home.entra(zanzibar.join("Sparita Zanzibar"));
-        assert_eq!(home.voci().unwrap_err().kind(), std::io::ErrorKind::NotFound);
-        let d = tascabile_platform::diagnosi_testo();
-        assert!(d.contains("] cartella: 1 cartelle e 2 file\n"), "{d}");
-        assert!(d.contains("] cartella: errore di lettura (NotFound)\n"), "{d}");
-        for parola in ["Zanzibar", "Kilimangiaro", "Timbuctù", "prove-app"] {
-            assert!(!d.contains(parola), "«{parola}» nella diagnosi:\n{d}");
-        }
-    }
-
-    #[test]
-    fn aggiorna_rilegge_la_cartella_aperta_e_i_numeri() {
+    fn aggiorna_rilegge_i_numeri() {
         let (radice, app) = radice_di_prova("home-aggiorna");
         let mut home = Home::nuova(radice.clone(), &app, true);
-        home.entra(radice.join("Download"));
-        assert!(home.voci().unwrap().is_empty());
         assert_eq!(home.numeri()[0], Some(0));
         std::fs::write(radice.join("Download/Arrivato.docx"), b"x").unwrap();
         home.aggiorna();
-        assert_eq!(home.voci().unwrap()[0].nome, "Arrivato.docx");
         assert_eq!(home.numeri()[0], Some(1));
-        // Rileggere non è entrare: la storia resta com'era.
-        home.indietro_cartella();
-        assert_eq!(home.cartella_aperta(), None);
     }
 }

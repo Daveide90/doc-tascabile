@@ -16,6 +16,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use eframe::egui::{self, Color32, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, WidgetInfo, WidgetType, pos2, vec2};
 
@@ -84,9 +85,95 @@ pub(crate) struct Riquadro {
     pub(crate) tutte: bool,
     gesto: Option<Gesto>,
     /// La parte stampata della pagina, che arriva dal suo thread.
-    inchiostro: Option<Receiver<Option<[f32; 4]>>>,
+    inchiostro: Option<Attesa>,
     /// Il dito ha già toccato il riquadro: quello che arriva dopo dal thread non lo sposta più.
     toccato: bool,
+}
+
+/// La risposta del thread che cerca la parte stampata. Finché questa attesa c'è, la ricerca serve:
+/// quando sparisce (il riquadro si chiude, il PDF si chiude, un altro riquadro prende il posto)
+/// una ricerca ancora in coda non parte più.
+struct Attesa {
+    arriva: Receiver<Option<[f32; 4]>>,
+    _serve: Arc<()>,
+}
+
+/// I lavori in sottofondo di un genere, uno alla volta in tutta l'app (controllo di Neon del 9/12
+/// sulla 0.10.2: il thread `ritaglio-inchiostro` nasceva a ogni apertura del riquadro, senza
+/// limite e senza modo di fermarlo; aprendo e chiudendo il riquadro su pagine pesanti i disegni
+/// si accumulavano). Un lavoro che gira non si interrompe (è un disegno solo del motore), ma
+/// dietro di lui ne aspetta al più uno, l'ultimo chiesto: quelli chiesti prima si buttano, e uno
+/// che non serve più a nessuno non parte.
+#[derive(Clone, Default)]
+pub(crate) struct UnoAllaVolta(Arc<Mutex<Coda>>);
+
+#[derive(Default)]
+struct Coda {
+    in_corso: bool,
+    prossimo: Option<Richiesta>,
+}
+
+struct Richiesta {
+    lavoro: Box<dyn FnOnce() + Send>,
+    serve: Weak<()>,
+}
+
+impl UnoAllaVolta {
+    /// Chiede `lavoro` su un thread di nome `nome`. `serve`: finché qualcuno lo tiene, il lavoro
+    /// serve ancora. Errore solo se il thread non nasce.
+    pub(crate) fn chiedi(&self, nome: &str, serve: &Arc<()>, lavoro: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        let richiesta = Richiesta { lavoro: Box::new(lavoro), serve: Arc::downgrade(serve) };
+        let mut coda = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if coda.in_corso {
+            // Chi aspettava prima non parte più: aveva chiesto per un riquadro che non c'è più.
+            coda.prossimo = Some(richiesta);
+            return Ok(());
+        }
+        coda.in_corso = true;
+        drop(coda);
+        let mut libera = Libera { coda: self.0.clone(), a_posto: false };
+        let nato = std::thread::Builder::new().name(nome.into()).spawn(move || {
+            let mut adesso = Some(richiesta);
+            while let Some(r) = adesso.take() {
+                if r.serve.strong_count() > 0 {
+                    (r.lavoro)();
+                }
+                let mut coda = libera.coda.lock().unwrap_or_else(PoisonError::into_inner);
+                adesso = coda.prossimo.take();
+                if adesso.is_none() {
+                    // Sotto lo stesso lucchetto: chi chiede da adesso fa nascere un thread nuovo.
+                    coda.in_corso = false;
+                    libera.a_posto = true;
+                }
+            }
+        });
+        // Se il thread non nasce, la chiusura si butta e `Libera` rimette la coda a posto.
+        nato.map(|_| ())
+    }
+
+    /// Per le prove: un lavoro gira o aspetta.
+    #[cfg(test)]
+    fn occupato(&self) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).in_corso
+    }
+}
+
+/// Rimette la coda a posto se il thread dei lavori finisce male: un lavoro va in panico, o il
+/// thread non è mai nato. Senza, la coda resterebbe occupata e nessuna ricerca partirebbe più.
+/// Quando il thread finisce bene la coda l'ha già liberata lui (`a_posto`).
+struct Libera {
+    coda: Arc<Mutex<Coda>>,
+    a_posto: bool,
+}
+
+impl Drop for Libera {
+    fn drop(&mut self) {
+        if !self.a_posto {
+            let mut coda = self.coda.lock().unwrap_or_else(PoisonError::into_inner);
+            coda.in_corso = false;
+            coda.prossimo = None;
+        }
+    }
 }
 
 /// Quello che il dito sta facendo col riquadro.
@@ -122,7 +209,7 @@ impl TascabileApp {
         if self.oscura_da_applicare() {
             return;
         }
-        let risveglio = self.risveglio.clone();
+        let (risveglio, cerca) = (self.risveglio.clone(), self.cerca_inchiostro.clone());
         let Some(p) = self.pdf.as_mut() else { return };
         let n = p.lettore.pagine();
         if n == 0 {
@@ -140,8 +227,9 @@ impl TascabileApp {
             let _ = manda.send(riquadro_inchiostrato(display, configurazione, pagina, misura));
             risveglio();
         };
-        let inchiostro = match std::thread::Builder::new().name("ritaglio-inchiostro".into()).spawn(lavoro) {
-            Ok(_) => Some(arriva),
+        let serve = Arc::new(());
+        let inchiostro = match cerca.chiedi("ritaglio-inchiostro", &serve, lavoro) {
+            Ok(()) => Some(Attesa { arriva, _serve: serve }),
             Err(e) => {
                 diagnosi(format!("pdf: ritaglio, parte stampata non cercata ({:?})", e.kind()));
                 None
@@ -167,8 +255,8 @@ impl TascabileApp {
         let dita = ui.input(|i| i.multi_touch().is_some()) || p.lettore.pizzica();
         let lettore = &p.lettore;
         let Some(r) = p.ritaglio.attivo.as_mut() else { return };
-        if let Some(arriva) = &r.inchiostro {
-            match arriva.try_recv() {
+        if let Some(attesa) = &r.inchiostro {
+            match attesa.arriva.try_recv() {
                 Ok(trovato) => {
                     match trovato {
                         Some(q) if !r.toccato => {
@@ -518,5 +606,72 @@ impl TascabileApp {
     #[doc(hidden)]
     pub fn ritaglio_pronto_di_prova(&self) -> Option<PathBuf> {
         self.pdf.as_ref().and_then(|p| p.ritaglio.pronto.clone())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Aspetta che la coda sia vuota e ferma, al più due secondi.
+    fn ferma(coda: &UnoAllaVolta) {
+        let da = Instant::now();
+        while coda.occupato() {
+            assert!(da.elapsed() < Duration::from_secs(2), "la coda dei lavori non si svuota");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Controllo di Neon del 9/12 sulla 0.10.2: la ricerca della parte stampata gira una alla
+    /// volta. Mentre una gira, di quelle chieste dopo parte solo l'ultima; e una che non serve più
+    /// a nessuno (il riquadro si è chiuso) non parte.
+    #[test]
+    fn la_ricerca_della_parte_stampata_gira_una_alla_volta_e_vince_l_ultima_chiesta() {
+        let coda = UnoAllaVolta::default();
+        let (insieme, massimo) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let fatti = Arc::new(Mutex::new(Vec::new()));
+        let (apri, cancello) = mpsc::channel::<()>();
+        let cancello = Arc::new(Mutex::new(cancello));
+        let lavoro = |n: usize| {
+            let (insieme, massimo, fatti, cancello) = (insieme.clone(), massimo.clone(), fatti.clone(), cancello.clone());
+            move || {
+                massimo.fetch_max(insieme.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                if n == 0 {
+                    // Il primo resta lì finché la prova non apre il cancello.
+                    cancello.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                fatti.lock().unwrap().push(n);
+                insieme.fetch_sub(1, Ordering::SeqCst);
+            }
+        };
+        let servono: Vec<Arc<()>> = (0..5).map(|_| Arc::new(())).collect();
+        for (n, serve) in servono.iter().enumerate().take(4) {
+            coda.chiedi("prova-uno-alla-volta", serve, lavoro(n)).unwrap();
+        }
+        apri.send(()).unwrap();
+        ferma(&coda);
+        assert_eq!(*fatti.lock().unwrap(), vec![0, 3], "girano il primo e l'ultimo chiesto, non quelli in mezzo");
+        assert_eq!(massimo.load(Ordering::SeqCst), 1, "due ricerche insieme");
+
+        // Una ricerca in coda che non serve più: il primo gira, lei aspetta, chi l'aspettava sparisce.
+        fatti.lock().unwrap().clear();
+        let (apri, cancello_nuovo) = mpsc::channel::<()>();
+        *cancello.lock().unwrap() = cancello_nuovo;
+        coda.chiedi("prova-uno-alla-volta", &servono[0], lavoro(0)).unwrap();
+        let chiusa = Arc::new(());
+        coda.chiedi("prova-uno-alla-volta", &chiusa, lavoro(4)).unwrap();
+        drop(chiusa);
+        apri.send(()).unwrap();
+        ferma(&coda);
+        assert_eq!(*fatti.lock().unwrap(), vec![0], "è partita una ricerca che non serviva più");
+        // E dopo la coda lavora ancora, anche se un lavoro è finito male.
+        coda.chiedi("prova-uno-alla-volta", &servono[1], || std::panic::resume_unwind(Box::new(()))).unwrap();
+        ferma(&coda);
+        coda.chiedi("prova-uno-alla-volta", &servono[4], lavoro(4)).unwrap();
+        ferma(&coda);
+        assert_eq!(*fatti.lock().unwrap(), vec![0, 4]);
     }
 }

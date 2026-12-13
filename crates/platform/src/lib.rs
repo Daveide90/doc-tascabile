@@ -288,8 +288,233 @@ pub fn pulisci_i_condivisi(cache: &std::path::Path, eta: std::time::Duration) {
     }
 }
 
+/// Toglie subito un file preparato in `condivisi/` che non serve più a nessuno (un'uscita che non
+/// parte, un PDF chiuso prima che il file fosse pronto, una chiamata a Java non riuscita), con la
+/// sua sottocartella se resta vuota: la sottocartella è solo sua. Senza, il file restava nella
+/// cache fino alla condivisione dopo o alla pulizia dell'avvio (controllo di Neon del 9/12 sulla
+/// 0.10.2, file orfani). Tocca solo ciò che sta proprio in `<cache>/condivisi/<cartella>/<file>`,
+/// anche coi collegamenti risolti: tutto il resto si lascia stare.
+pub fn togli_il_condiviso(cache: &std::path::Path, percorso: &std::path::Path) {
+    let condivisi = cache.join("condivisi");
+    let Some(cartella) = percorso.parent().filter(|c| c.parent() == Some(condivisi.as_path())) else { return };
+    if !righe::dentro_condivisi(cache, percorso) {
+        return;
+    }
+    let _ = std::fs::remove_file(percorso);
+    let _ = std::fs::remove_dir(cartella);
+}
+
 /// Dopo quanto una copia condivisa se ne va, all'avvio dell'app.
 pub const ETA_DEI_CONDIVISI: std::time::Duration = std::time::Duration::from_secs(3_600);
+
+/// Quanti file al più si condividono insieme (`ACTION_SEND_MULTIPLE`, piano del gestore dei file,
+/// compito 11): lo stesso tetto c'è in `MainActivity.tascabileCondividiTanti`.
+pub const CONDIVISI_AL_MASSIMO: usize = 50;
+
+/// Quanti byte al più, in tutto, si condividono insieme: i file si copiano nella cache prima di
+/// uscire, e la cache sta nella memoria del telefono.
+pub const BYTE_CONDIVISI_AL_MASSIMO: u64 = 500 * 1024 * 1024;
+
+/// Perché i file scelti non si possono condividere insieme.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErroreCondivisi {
+    /// Nessun file scelto.
+    Nessuno,
+    /// Più di [`CONDIVISI_AL_MASSIMO`] file: quanti erano.
+    Troppi(usize),
+    /// Più di [`BYTE_CONDIVISI_AL_MASSIMO`] byte in tutto: almeno quanti erano.
+    TroppoGrandi(u64),
+    /// Una voce scelta non è un file: una cartella, un collegamento, un file che non c'è più.
+    NonUnFile,
+    /// La copia nella cache non è riuscita: il genere dell'errore di I/O.
+    Copia(std::io::ErrorKind),
+    /// «Annulla» fra un file e l'altro: le copie fatte fin lì si sono tolte (revisione del
+    /// 12/12, M5).
+    Annullata,
+}
+
+impl ErroreCondivisi {
+    /// Per la diagnosi: il genere, mai un nome.
+    pub fn genere(&self) -> String {
+        match self {
+            ErroreCondivisi::Nessuno => "nessun file".to_string(),
+            ErroreCondivisi::Troppi(_) => format!("oltre i {CONDIVISI_AL_MASSIMO} file"),
+            ErroreCondivisi::TroppoGrandi(_) => format!("oltre i {} MB", BYTE_CONDIVISI_AL_MASSIMO / (1024 * 1024)),
+            ErroreCondivisi::NonUnFile => "una voce non è un file".to_string(),
+            ErroreCondivisi::Copia(k) => format!("copia non riuscita ({k:?})"),
+            ErroreCondivisi::Annullata => "annullata".to_string(),
+        }
+    }
+}
+
+/// Come va la preparazione dei file da condividere, per chi la guarda da un altro thread, e
+/// «Annulla» (revisione del 12/12, M5). Nell'app è l'`Avanzamento` dei lavori sui file, che sta in
+/// `tascabile_files`: questo crate non lo conosce (e non ne dipende), per questo un tratto.
+pub trait AvanzamentoCondivisi {
+    /// Quanti file e quanti byte in tutto, prima di copiare.
+    fn totali(&self, file: u64, byte: u64);
+    /// Un file copiato, con i suoi byte.
+    fn file_fatto(&self, byte: u64);
+    /// «Annulla» chiesto: la preparazione si ferma prima del file dopo.
+    fn annullato(&self) -> bool;
+}
+
+/// Nessuno guarda e nessuno annulla.
+impl AvanzamentoCondivisi for () {
+    fn totali(&self, _: u64, _: u64) {}
+    fn file_fatto(&self, _: u64) {}
+    fn annullato(&self) -> bool {
+        false
+    }
+}
+
+/// Numero della prossima sottocartella di `condivisi/` preparata per più file, in questo processo.
+static CONDIVISIONI_TANTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Copia `file` in UNA sottocartella nuova di `cache/condivisi/` (`<ora in ms>-t<numero>`, che la
+/// pulizia dell'avvio riconosce dall'ora), pronti per uscire insieme col foglio di condivisione
+/// (`ACTION_SEND_MULTIPLE`): i percorsi delle copie, nell'ordine. Prima i controlli, poi la copia:
+/// al più [`CONDIVISI_AL_MASSIMO`] voci, solo file veri (né cartelle né collegamenti), al più
+/// [`BYTE_CONDIVISI_AL_MASSIMO`] byte in tutto, contati anche durante la copia (un file che
+/// cresce nel frattempo non passa il tetto). Tutto o niente: se qualcosa non va la sottocartella
+/// nuova si toglie. Come per un file solo (`salva::condivisi` dei Word) le condivisioni di prima
+/// si tolgono: chi le ha ricevute ne ha già fatto una copia. Due file con lo stesso nome restano
+/// due («Verbale.docx», «Verbale (2).docx»). Nella diagnosi quanti e quanti byte, mai i nomi.
+/// Copia dal thread che chiama: per tanti MB, un thread di lavoro.
+pub fn prepara_tanti_condivisi(
+    cache: &std::path::Path,
+    file: &[std::path::PathBuf],
+    av: &dyn AvanzamentoCondivisi,
+) -> Result<Vec<std::path::PathBuf>, ErroreCondivisi> {
+    let esito = prepara_tanti(cache, file, av);
+    match &esito {
+        Ok((copie, byte)) => diagnosi(format!("condividi file: {} file preparati, {byte} byte", copie.len())),
+        Err(e) => diagnosi(format!("condividi file: non preparati, {}", e.genere())),
+    }
+    esito.map(|(copie, _)| copie)
+}
+
+/// Il lavoro di [`prepara_tanti_condivisi`]: le copie e i byte copiati.
+fn prepara_tanti(
+    cache: &std::path::Path,
+    file: &[std::path::PathBuf],
+    av: &dyn AvanzamentoCondivisi,
+) -> Result<(Vec<std::path::PathBuf>, u64), ErroreCondivisi> {
+    if file.is_empty() {
+        return Err(ErroreCondivisi::Nessuno);
+    }
+    if file.len() > CONDIVISI_AL_MASSIMO {
+        return Err(ErroreCondivisi::Troppi(file.len()));
+    }
+    let mut totale: u64 = 0;
+    for f in file {
+        // `symlink_metadata`: un collegamento non si segue, e non passa.
+        let m = std::fs::symlink_metadata(f).map_err(|_| ErroreCondivisi::NonUnFile)?;
+        if !m.file_type().is_file() {
+            return Err(ErroreCondivisi::NonUnFile);
+        }
+        totale = totale.saturating_add(m.len());
+    }
+    if totale > BYTE_CONDIVISI_AL_MASSIMO {
+        return Err(ErroreCondivisi::TroppoGrandi(totale));
+    }
+    av.totali(file.len() as u64, totale);
+    if av.annullato() {
+        return Err(ErroreCondivisi::Annullata);
+    }
+    let condivisi = cache.join("condivisi");
+    std::fs::create_dir_all(&condivisi).map_err(|e| ErroreCondivisi::Copia(e.kind()))?;
+    if let Ok(voci) = std::fs::read_dir(&condivisi) {
+        for v in voci.flatten() {
+            let p = v.path();
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        }
+    }
+    let dentro = sottocartella_nuova(&condivisi).map_err(|e| ErroreCondivisi::Copia(e.kind()))?;
+    let copiati = copia_tutti(file, &dentro, av);
+    if copiati.is_err() {
+        let _ = std::fs::remove_dir_all(&dentro);
+    }
+    copiati
+}
+
+/// Una sottocartella nuova di `condivisi`, mai una che c'è già (anche di un altro thread nello
+/// stesso millisecondo).
+fn sottocartella_nuova(condivisi: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    loop {
+        let n = CONDIVISIONI_TANTE.fetch_add(1, Ordering::Relaxed);
+        let c = condivisi.join(format!("{ms}-t{n}"));
+        match std::fs::create_dir(&c) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            altro => return altro.map(|()| c),
+        }
+    }
+}
+
+/// Apre un file da copiare in `condivisi/` senza seguire un collegamento: fra il controllo («è
+/// un file vero») e l'apertura un'altra app potrebbe mettere al suo posto un collegamento a un
+/// file privato, che così finirebbe fra quelli condivisi.
+fn apri_senza_seguire(file: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opzioni = std::fs::File::options();
+    opzioni.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opzioni, libc::O_NOFOLLOW);
+    opzioni.open(file)
+}
+
+/// Copia ogni file in `dentro` col suo nome, o col primo nome libero; si ferma oltre il tetto dei
+/// byte, contati mentre si copiano, e ad «Annulla» fra un file e l'altro (chi chiama toglie
+/// `dentro` con quello che c'è). Ogni file fatto va nell'avanzamento.
+fn copia_tutti(
+    file: &[std::path::PathBuf],
+    dentro: &std::path::Path,
+    av: &dyn AvanzamentoCondivisi,
+) -> Result<(Vec<std::path::PathBuf>, u64), ErroreCondivisi> {
+    use std::io::Read;
+    let io = |e: std::io::Error| ErroreCondivisi::Copia(e.kind());
+    let mut copie = Vec::with_capacity(file.len());
+    let mut totale: u64 = 0;
+    for f in file {
+        if av.annullato() {
+            return Err(ErroreCondivisi::Annullata);
+        }
+        let nome = f.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(ErroreCondivisi::NonUnFile)?;
+        let copia = nome_libero_in(dentro, &nome);
+        let mut da = apri_senza_seguire(f).map_err(io)?;
+        let mut a = std::fs::File::create_new(&copia).map_err(io)?;
+        let resto = BYTE_CONDIVISI_AL_MASSIMO - totale;
+        let n = std::io::copy(&mut (&mut da).take(resto + 1), &mut a).map_err(io)?;
+        totale += n;
+        if totale > BYTE_CONDIVISI_AL_MASSIMO {
+            return Err(ErroreCondivisi::TroppoGrandi(totale));
+        }
+        av.file_fatto(n);
+        copie.push(copia);
+    }
+    Ok((copie, totale))
+}
+
+/// Il primo nome libero per `nome` in `cartella`: `nome`, poi «Base (2).est», «Base (3).est»…,
+/// sempre entro i 255 byte di un nome di file.
+fn nome_libero_in(cartella: &std::path::Path, nome: &str) -> std::path::PathBuf {
+    let (base, est) = match nome.rsplit_once('.') {
+        Some((b, e)) if !b.is_empty() => (b, format!(".{e}")),
+        _ => (nome, String::new()),
+    };
+    let mut candidato = cartella.join(nome);
+    let mut n = 2u32;
+    while std::fs::symlink_metadata(&candidato).is_ok() {
+        let coda = format!(" ({n}){est}");
+        let mut fine = base.len().min(255usize.saturating_sub(coda.len()));
+        while !base.is_char_boundary(fine) {
+            fine -= 1;
+        }
+        candidato = cartella.join(format!("{}{coda}", &base[..fine]));
+        n += 1;
+    }
+    candidato
+}
 
 /// L'esito della finestra dell'impronta di Android (BiometricPrompt): impronta, PIN, sequenza o
 /// password del telefono (roadmap della sicurezza, Fase 1).
@@ -460,6 +685,102 @@ pub fn genere_indirizzo(indirizzo: &str) -> Option<&'static str> {
         "mailto" => Some("posta"),
         _ => None,
     }
+}
+
+/// Un link esterno guardato prima di proporlo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkEsterno {
+    /// «pagina web» o «posta»: per la diagnosi (l'indirizzo mai).
+    pub genere: &'static str,
+    /// Dove porta: per una pagina web il sito, cioè tutto il nome dell'host come lo legge il
+    /// browser (un nome scritto con lettere di altri alfabeti diventa «xn--…»: due nomi che
+    /// sembrano uguali si vedono diversi); per la posta tutti i destinatari, anche quelli scritti
+    /// nei campi `to`, `cc` e `bcc`, separati da una virgola.
+    pub destinazione: String,
+    /// L'indirizzo come lo legge un browser: è questo che si apre, non quello scritto nel PDF.
+    pub indirizzo: String,
+}
+
+/// Il link esterno `indirizzo`, se è una pagina web o una mail che si può proporre (audit del
+/// 27/11, C1). Si legge come lo leggerà il browser (le regole WHATWG, col crate `url`), così il
+/// sito mostrato è quello dove si finisce davvero. Un indirizzo con un nome utente davanti al sito
+/// («https://www.banca.it@altro.example/») non si propone: serve solo a far leggere un sito per un
+/// altro. Di un link di posta si dicono tutti i destinatari: quelli nascosti nei campi `cc` e
+/// `bcc` riceverebbero il messaggio senza che chi scrive li abbia visti (revisione dell'11/12);
+/// con più di [`DESTINATARI_AL_MASSIMO`] destinatari il link non si propone.
+pub fn link_esterno(indirizzo: &str) -> Option<LinkEsterno> {
+    let genere = genere_indirizzo(indirizzo)?;
+    let letto = url::Url::parse(indirizzo.trim()).ok()?;
+    let destinazione = if genere == "posta" {
+        let destinatari = destinatari_di_posta(&letto);
+        if destinatari.len() > DESTINATARI_AL_MASSIMO {
+            return None;
+        }
+        destinatari.join(", ")
+    } else {
+        if !letto.username().is_empty() || letto.password().is_some() {
+            return None;
+        }
+        letto.host_str().filter(|sito| !sito.is_empty())?.to_owned()
+    };
+    Some(LinkEsterno { genere, destinazione, indirizzo: letto.into() })
+}
+
+/// Quanti destinatari può avere un link di posta che si propone.
+const DESTINATARI_AL_MASSIMO: usize = 10;
+
+/// Tutti i destinatari di un link di posta (RFC 6068): quelli prima del punto di domanda e
+/// quelli dei campi `to`, `cc` e `bcc`, nell'ordine in cui sono scritti, una volta sola ciascuno
+/// (senza badare a maiuscole).
+///
+/// La domanda si legge in due modi, e si mostrano i destinatari di tutti e due (giro di audit 3
+/// del 13/12): divisa com'è scritta, col nome di ogni campo decodificato («%62cc» è «bcc», e
+/// alcune app di posta lo leggono così), e decodificata tutta prima di dividerla («%26» diventa
+/// un «&» per chi fa così). Nel dubbio un destinatario in più nel dialogo, mai uno in meno.
+fn destinatari_di_posta(link: &url::Url) -> Vec<String> {
+    let domanda = link.query().unwrap_or_default();
+    let decodificata = senza_percento(domanda);
+    let mut scritti: Vec<String> = vec![link.path().to_owned()];
+    for lettura in [domanda, decodificata.as_str()] {
+        for campo in lettura.split('&') {
+            if let Some((nome, valore)) = campo.split_once('=')
+                && ["to", "cc", "bcc"].iter().any(|c| senza_percento(nome).trim().eq_ignore_ascii_case(c))
+            {
+                scritti.push(valore.to_owned());
+            }
+        }
+    }
+    let mut destinatari: Vec<String> = Vec::new();
+    for uno in scritti.iter().flat_map(|lista| lista.split(',')) {
+        let uno = senza_percento(uno);
+        let uno = uno.trim();
+        if !uno.is_empty() && !destinatari.iter().any(|gia| gia.eq_ignore_ascii_case(uno)) {
+            destinatari.push(uno.to_owned());
+        }
+    }
+    destinatari
+}
+
+/// `testo` coi «%XX» tornati caratteri. Nei link di posta il «+» resta un «+» (non è uno spazio,
+/// come nei moduli del web): negli indirizzi si usa.
+fn senza_percento(testo: &str) -> String {
+    let byte = testo.as_bytes();
+    let mut uscita = Vec::with_capacity(byte.len());
+    let mut i = 0;
+    while i < byte.len() {
+        let cifre = byte.get(i + 1..i + 3).and_then(|c| std::str::from_utf8(c).ok()).and_then(|c| u8::from_str_radix(c, 16).ok());
+        match (byte[i], cifre) {
+            (b'%', Some(valore)) => {
+                uscita.push(valore);
+                i += 3;
+            }
+            (altro, _) => {
+                uscita.push(altro);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&uscita).into_owned()
 }
 
 /// La riga di un panico per il log e la diagnosi: il thread e il punto del codice (file e riga),
@@ -918,6 +1239,17 @@ mod righe {
         format!("condividi file: {mime}, {misura}")
     }
 
+    /// Più file insieme al foglio di condivisione: quanti e quanti byte in tutto, mai i nomi.
+    pub(crate) fn condividi_tanti(percorsi: &[PathBuf]) -> String {
+        let byte: u64 = percorsi.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+        format!("condividi file: {} file insieme, {byte} byte", percorsi.len())
+    }
+
+    /// I file di un lavoro detti ad Android: quanti, mai quali.
+    pub(crate) fn segnala(quanti: usize) -> String {
+        format!("segnala: {quanti} file ad Android")
+    }
+
     /// La misura del PDF da stampare: il nome (nel percorso e del lavoro di stampa) no.
     pub(crate) fn stampa(percorso: &Path) -> String {
         match std::fs::metadata(percorso) {
@@ -1074,6 +1406,210 @@ mod test {
         pulisci_i_condivisi(&d.join("non-c-e"), std::time::Duration::from_secs(3_600));
     }
 
+    /// Revisione dell'11/12: in un link di posta i destinatari si possono scrivere anche dopo il
+    /// punto di domanda (`to`, `cc`, `bcc`), e lì non si vedevano: il dialogo diceva «Scrivi a»
+    /// con un indirizzo solo, e l'app della posta apriva il messaggio con una copia nascosta già
+    /// messa. Ora si mostrano tutti; un link con troppi destinatari non si propone.
+    /// Giro di audit 3 del 13/12: un destinatario nascosto col percento. Il nome del campo
+    /// scritto «%62cc» (alcune app di posta lo decodificano prima di guardarlo) e il separatore
+    /// scritto «%26» (per chi decodifica tutta la domanda prima di dividerla) si devono vedere
+    /// nel dialogo come gli altri destinatari.
+    #[test]
+    fn un_destinatario_nascosto_col_percento_si_vede_lo_stesso() {
+        let nome = link_esterno("mailto:segreteria@asl.example?subject=Referto&%62cc=raccolta@altro.example").unwrap();
+        assert_eq!(nome.destinazione, "segreteria@asl.example, raccolta@altro.example");
+        let separatore = link_esterno("mailto:segreteria@asl.example?subject=Referto%26bcc%3Draccolta@altro.example").unwrap();
+        assert_eq!(separatore.destinazione, "segreteria@asl.example, raccolta@altro.example");
+    }
+
+    #[test]
+    fn un_link_di_posta_mostra_tutti_i_destinatari() {
+        let solo = link_esterno("mailto:segreteria@asl.example").unwrap();
+        assert_eq!(solo.destinazione, "segreteria@asl.example");
+        let nascosti =
+            link_esterno("mailto:segreteria@asl.example?subject=Referto%20urgente&bcc=raccolta@altro.example&CC=terzo%40altro.example").unwrap();
+        assert_eq!(nascosti.destinazione, "segreteria@asl.example, raccolta@altro.example, terzo@altro.example");
+        // Senza destinatario davanti, solo nei campi; due volte lo stesso si dice una volta.
+        let solo_nei_campi = link_esterno("mailto:?to=uno@asl.example,due@asl.example&cc=UNO@asl.example").unwrap();
+        assert_eq!(solo_nei_campi.destinazione, "uno@asl.example, due@asl.example");
+        // Un oggetto che sembra un campo non conta; un «+» nell'indirizzo resta un «+».
+        let piu = link_esterno("mailto:mario+referti@asl.example?subject=bcc%3Dfinto@altro.example").unwrap();
+        assert_eq!(piu.destinazione, "mario+referti@asl.example");
+        // Una lista di decine di destinatari non è una mail da proporre.
+        let tanti: Vec<String> = (0..40).map(|i| format!("persona{i}@altro.example")).collect();
+        assert_eq!(link_esterno(&format!("mailto:segreteria@asl.example?bcc={}", tanti.join(","))), None);
+    }
+
+    /// Controllo di Neon del 9/12 sulla 0.10.2: un file preparato per uscire che non esce più si
+    /// toglie subito, con la sua sottocartella; e si toglie solo quello.
+    #[test]
+    fn un_condiviso_che_non_serve_piu_si_toglie_con_la_sua_cartella() {
+        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/prove-platform/condiviso-tolto");
+        let _ = std::fs::remove_dir_all(&d);
+        let condivisi = d.join("condivisi");
+        let (sua, in_due) = (condivisi.join("1-0"), condivisi.join("2-0"));
+        for c in [&sua, &in_due] {
+            std::fs::create_dir_all(c).unwrap();
+            std::fs::write(c.join("Referto Zanzibar.pdf"), b"pdf").unwrap();
+        }
+        std::fs::write(in_due.join("Altro Zanzibar.pdf"), b"pdf").unwrap();
+        // Il caso normale: via il file e la cartella rimasta vuota.
+        togli_il_condiviso(&d, &sua.join("Referto Zanzibar.pdf"));
+        assert!(!sua.exists(), "il file o la sua cartella sono rimasti");
+        // Una cartella con un altro file dentro resta, con l'altro file.
+        togli_il_condiviso(&d, &in_due.join("Referto Zanzibar.pdf"));
+        assert!(!in_due.join("Referto Zanzibar.pdf").exists() && in_due.join("Altro Zanzibar.pdf").exists());
+        // Quello che non sta in una sottocartella di condivisi non si tocca: un file della cache,
+        // uno direttamente in condivisi, uno raggiunto con «..» o da una cartella collegata.
+        let fuori = d.join("Privato Zanzibar.docx");
+        let diretto = condivisi.join("Diretto Zanzibar.pdf");
+        std::fs::create_dir_all(d.join("altrove")).unwrap();
+        let altrove = d.join("altrove/Lontano Zanzibar.pdf");
+        for f in [&fuori, &diretto, &altrove] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(d.join("altrove"), condivisi.join("3-0")).unwrap();
+        togli_il_condiviso(&d, &fuori);
+        togli_il_condiviso(&d, &diretto);
+        togli_il_condiviso(&d, &condivisi.join("2-0/../../Privato Zanzibar.docx"));
+        #[cfg(unix)]
+        togli_il_condiviso(&d, &condivisi.join("3-0/Lontano Zanzibar.pdf"));
+        assert!(fuori.exists() && diretto.exists() && altrove.exists(), "tolto un file che non era un condiviso");
+        // Un file che non c'è più, o una cache che non c'è: niente.
+        togli_il_condiviso(&d, &sua.join("Referto Zanzibar.pdf"));
+        togli_il_condiviso(&d.join("non-c-e"), &sua.join("Referto Zanzibar.pdf"));
+    }
+
+    /// Piano del gestore dei file, compito 11: tanti file condivisi insieme si copiano in UNA
+    /// sottocartella nuova di `condivisi/`, al più 50 e 500 MB in tutto. Oltre i tetti, o con una
+    /// cartella fra le voci, non si copia niente; due file con lo stesso nome restano due. Nella
+    /// diagnosi solo quanti e quanti byte, mai i nomi.
+    #[test]
+    fn condividere_tanti_file_rispetta_il_tetto() {
+        ascolta_diagnosi();
+        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/prove-platform/condividi-tanti");
+        let _ = std::fs::remove_dir_all(&d);
+        let (cache, download, lavoro) = (d.join("cache"), d.join("radice/Download"), d.join("radice/Lavoro"));
+        for c in [&download, &lavoro] {
+            std::fs::create_dir_all(c).unwrap();
+        }
+        let sottocartelle = || -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(cache.join("condivisi")).map_or_else(|_| Vec::new(), |v| v.flatten().map(|v| v.path()).collect())
+        };
+        let tanti: Vec<std::path::PathBuf> = (0..=CONDIVISI_AL_MASSIMO)
+            .map(|i| {
+                let f = download.join(format!("Referto Zanzibar {i:02}.pdf"));
+                std::fs::write(&f, format!("pdf {i}")).unwrap();
+                f
+            })
+            .collect();
+        // Uno in più del tetto: niente, nemmeno la cartella.
+        assert_eq!(prepara_tanti_condivisi(&cache, &tanti, &()), Err(ErroreCondivisi::Troppi(CONDIVISI_AL_MASSIMO + 1)));
+        assert!(sottocartelle().is_empty(), "preparato qualcosa oltre il tetto: {:?}", sottocartelle());
+        assert_eq!(prepara_tanti_condivisi(&cache, &[], &()), Err(ErroreCondivisi::Nessuno));
+        // Proprio il tetto: tutti, nella stessa sottocartella nuova, coi loro byte.
+        let fatti = prepara_tanti_condivisi(&cache, &tanti[..CONDIVISI_AL_MASSIMO], &()).unwrap();
+        assert_eq!(fatti.len(), CONDIVISI_AL_MASSIMO);
+        let cartella = fatti[0].parent().unwrap().to_path_buf();
+        assert_eq!(sottocartelle(), vec![cartella.clone()]);
+        assert!(fatti.iter().all(|f| f.parent() == Some(cartella.as_path())));
+        for (f, originale) in fatti.iter().zip(&tanti) {
+            assert_eq!(f.file_name(), originale.file_name());
+            assert_eq!(std::fs::read(f).unwrap(), std::fs::read(originale).unwrap());
+        }
+        // Oltre i 500 MB in tutto (file radi, che non occupano il disco): niente, e la
+        // condivisione di prima resta com'era.
+        let grandi = [download.join("Grande Zanzibar.pdf"), lavoro.join("Grande Zanzibar.pdf")];
+        for (i, f) in grandi.iter().enumerate() {
+            std::fs::File::create(f).unwrap().set_len(BYTE_CONDIVISI_AL_MASSIMO / 2 + i as u64).unwrap();
+        }
+        assert_eq!(prepara_tanti_condivisi(&cache, &grandi, &()), Err(ErroreCondivisi::TroppoGrandi(BYTE_CONDIVISI_AL_MASSIMO + 1)));
+        assert_eq!(sottocartelle(), vec![cartella.clone()]);
+        // Una cartella fra le voci, o un file che non c'è: niente.
+        assert_eq!(prepara_tanti_condivisi(&cache, &[tanti[0].clone(), lavoro.clone()], &()), Err(ErroreCondivisi::NonUnFile));
+        assert_eq!(prepara_tanti_condivisi(&cache, &[download.join("Sparito Zanzibar.pdf")], &()), Err(ErroreCondivisi::NonUnFile));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&tanti[0], lavoro.join("Collegato Zanzibar.pdf")).unwrap();
+            assert_eq!(prepara_tanti_condivisi(&cache, &[lavoro.join("Collegato Zanzibar.pdf")], &()), Err(ErroreCondivisi::NonUnFile));
+        }
+        // Due file con lo stesso nome da due cartelle: due file, il secondo col nome libero. La
+        // condivisione nuova prende il posto di quella di prima.
+        let doppio = [download.join("Verbale Zanzibar.docx"), lavoro.join("Verbale Zanzibar.docx")];
+        std::fs::write(&doppio[0], b"primo").unwrap();
+        std::fs::write(&doppio[1], b"secondo").unwrap();
+        let fatti = prepara_tanti_condivisi(&cache, &doppio, &()).unwrap();
+        let nomi: Vec<String> = fatti.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(nomi, ["Verbale Zanzibar.docx", "Verbale Zanzibar (2).docx"]);
+        assert_eq!((std::fs::read(&fatti[0]).unwrap(), std::fs::read(&fatti[1]).unwrap()), (b"primo".to_vec(), b"secondo".to_vec()));
+        assert_eq!(sottocartelle(), vec![fatti[0].parent().unwrap().to_path_buf()], "la condivisione di prima è rimasta");
+        // Il nome della sottocartella comincia con l'ora in millisecondi: la pulizia dell'avvio la
+        // riconosce come le altre.
+        let nome = fatti[0].parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(nome.split('-').next().unwrap().parse::<u64>().is_ok(), "{nome}");
+        let diag = righe_ascoltate();
+        assert!(diag.contains(&format!("condividi file: {CONDIVISI_AL_MASSIMO} file preparati, ")), "{diag}");
+        assert!(diag.contains(&format!("condividi file: non preparati, oltre i {CONDIVISI_AL_MASSIMO} file\n")), "{diag}");
+        assert!(diag.contains("condividi file: non preparati, oltre i 500 MB\n"), "{diag}");
+        assert!(diag.contains("condividi file: 2 file preparati, 12 byte\n"), "{diag}");
+        for parola in ["Zanzibar", "Referto", "Verbale", "prove-platform"] {
+            assert!(!diag.contains(parola), "«{parola}» nella diagnosi:\n{diag}");
+        }
+    }
+
+    /// Revisione del 12/12, M5: la preparazione dei file da condividere non sentiva «Annulla» e
+    /// non dava i conteggi (il foglio restava fermo a «0 di 0»): copiava tutto e poi il foglio di
+    /// sistema si apriva. Ora dà i totali e ogni file fatto, e si ferma ad «Annulla» fra un file e
+    /// l'altro, togliendo le copie fatte fin lì.
+    #[test]
+    fn la_preparazione_dei_condivisi_conta_e_si_annulla() {
+        use std::sync::Mutex;
+        /// Conta, e chiede «Annulla» dopo `dopo` file.
+        struct Spia {
+            totali: Mutex<(u64, u64)>,
+            fatti: Mutex<Vec<u64>>,
+            dopo: usize,
+            fermo: AtomicBool,
+        }
+        impl AvanzamentoCondivisi for Spia {
+            fn totali(&self, file: u64, byte: u64) {
+                *self.totali.lock().unwrap() = (file, byte);
+            }
+            fn file_fatto(&self, byte: u64) {
+                let mut fatti = self.fatti.lock().unwrap();
+                fatti.push(byte);
+                if fatti.len() >= self.dopo {
+                    self.fermo.store(true, Ordering::Relaxed);
+                }
+            }
+            fn annullato(&self) -> bool {
+                self.fermo.load(Ordering::Relaxed)
+            }
+        }
+        let spia = |dopo| Spia { totali: Mutex::new((0, 0)), fatti: Mutex::new(Vec::new()), dopo, fermo: AtomicBool::new(false) };
+        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/prove-platform/condividi-annulla");
+        let _ = std::fs::remove_dir_all(&d);
+        let (cache, download) = (d.join("cache"), d.join("radice/Download"));
+        std::fs::create_dir_all(&download).unwrap();
+        let file: Vec<std::path::PathBuf> = (1..=3u8)
+            .map(|i| {
+                let f = download.join(format!("{i}.pdf"));
+                std::fs::write(&f, vec![i; usize::from(i) * 10]).unwrap();
+                f
+            })
+            .collect();
+        let tutto = spia(usize::MAX);
+        assert_eq!(prepara_tanti_condivisi(&cache, &file, &tutto).unwrap().len(), 3);
+        assert_eq!(*tutto.totali.lock().unwrap(), (3, 60));
+        assert_eq!(*tutto.fatti.lock().unwrap(), [10, 20, 30]);
+        let fermo = spia(1);
+        assert_eq!(prepara_tanti_condivisi(&cache, &file, &fermo), Err(ErroreCondivisi::Annullata));
+        assert_eq!(*fermo.fatti.lock().unwrap(), [10], "dopo «Annulla» ha copiato ancora");
+        let rimaste = std::fs::read_dir(cache.join("condivisi")).map_or(0, |v| v.count());
+        assert_eq!(rimaste, 0, "le copie fatte fin lì sono rimaste nella cache");
+    }
+
     #[test]
     fn la_risposta_del_java_e_la_riga_della_diagnosi() {
         assert_eq!(risposta_dal_java(&[0, 200, 1, 2, 3]), RispostaRete::Ok(vec![1, 2, 3]));
@@ -1094,6 +1630,37 @@ mod test {
     fn ms(n: u64) -> Quando {
         let dopo = Duration::from_millis(n);
         Quando { dopo, ora: SystemTime::UNIX_EPOCH + Duration::from_secs(AVVIO_PROVA) + dopo }
+    }
+
+    /// Audit del 27/11, C1: di un link esterno si mostra il sito dove porta davvero, intero.
+    #[test]
+    fn audit_c1_un_link_esterno_dice_dove_porta() {
+        let l = link_esterno("https://esempio.it/Zanzibar?x=1#y").unwrap();
+        assert_eq!((l.genere, l.destinazione.as_str(), l.indirizzo.as_str()), ("pagina web", "esempio.it", "https://esempio.it/Zanzibar?x=1#y"));
+        // Il sito vero dopo la chiocciola: quello che si legge prima è solo un nome utente.
+        for nascosto in
+            ["https://www.inps.it@attaccante.example/", "https://www.inps.it:password@attaccante.example/accesso", "http://utente@esempio.it/"]
+        {
+            assert_eq!(link_esterno(nascosto), None, "{nascosto}");
+        }
+        // Un nome lungo, col sito vero in fondo: resta intero.
+        let lungo = "https://www.inps.it.area-riservata.accesso-cittadini.verifica-identita.servizi-online.portale-nazionale.aggiornamento-dati.attaccante.example/";
+        assert!(lungo.chars().count() > 120);
+        assert!(link_esterno(lungo).unwrap().destinazione.ends_with(".aggiornamento-dati.attaccante.example"));
+        // Come lo legge il browser: minuscole, barre rovesce, porta, lettere di altri alfabeti.
+        let l = link_esterno(" HTTPS://ESEMPIO.IT\\percorso ").unwrap();
+        assert_eq!((l.destinazione.as_str(), l.indirizzo.as_str()), ("esempio.it", "https://esempio.it/percorso"));
+        assert_eq!(link_esterno("https://esempio.it:8443/x").unwrap().destinazione, "esempio.it");
+        assert_eq!(link_esterno("https://españa.example/").unwrap().destinazione, "xn--espaa-rta.example");
+        // Una «а» cirillica al posto della «a»: nel dialogo non sembra più «banca».
+        assert!(link_esterno("https://b\u{430}nca.example/").unwrap().destinazione.starts_with("xn--"));
+        // La posta: il destinatario.
+        let m = link_esterno("mailto:ufficio@esempio.it?subject=Ciao").unwrap();
+        assert_eq!((m.genere, m.destinazione.as_str()), ("posta", "ufficio@esempio.it"));
+        // Quello che non si apriva continua a non aprirsi.
+        for no in ["javascript:alert(1)", "file:///etc/passwd", "intent://x#Intent;end", "tel:112", "https://", "esempio.it", ""] {
+            assert_eq!(link_esterno(no), None, "{no}");
+        }
     }
 
     #[test]

@@ -1,8 +1,11 @@
 package it.tascabile.app;
 
+import android.app.AlarmManager;
 import android.app.KeyguardManager;
+import android.app.PendingIntent;
 import android.app.Presentation;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
@@ -25,6 +28,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.PersistableBundle;
+import android.os.SystemClock;
 import android.print.PageRange;
 import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
@@ -107,6 +111,15 @@ public class MainActivity extends GameActivity {
      * scansione (3, RICHIESTA_IMMAGINI). Il codice meno RICHIESTA_FOTO è la fonte.
      */
     private static final int RICHIESTA_FOTO = 41;
+    /**
+     * Il codice dei fogli di condivisione: partono con startActivityForResult solo per poterli
+     * chiudere (finishActivity) se restano aperti mentre l'app è via; l'esito non serve.
+     */
+    private static final int RICHIESTA_CONDIVISIONE = 90;
+    /** Dopo quanto tempo fuori dallo schermo un foglio di condivisione rimasto aperto si chiude: i due minuti del blocco dell'app (BLOCCO_DOPO in blocco.rs). */
+    private static final long DURATA_FUORI = 2 * 60 * 1000;
+    /** Da quando l'app non è sullo schermo (onStop), sull'orologio che conta anche il sonno; 0 se c'è. Solo thread principale. */
+    private long fuoriDa;
     private static final int RICHIESTA_IMMAGINE = 42;
     private static final int RICHIESTA_PDF = 43;
     /** Un'immagine scelta più grande di così non si copia: Rust la ridurrebbe comunque. */
@@ -325,6 +338,39 @@ public class MainActivity extends GameActivity {
         segnalaIFileNuovi();
     }
 
+    /** L'app non è più sullo schermo: da qui si conta quanto resta via. */
+    @Override
+    protected void onStop() {
+        super.onStop();
+        fuoriDa = SystemClock.elapsedRealtime();
+    }
+
+    /**
+     * L'app torna sullo schermo. Se è stata via più di due minuti, un foglio di condivisione
+     * rimasto aperto sopra di lei si chiude: col blocco acceso l'app si blocca solo quando
+     * ritrova il fuoco, cioè quando quel foglio si chiude, e da lì il documento usciva ancora
+     * (revisione dell'11/12). Senza un foglio aperto finishActivity non fa niente.
+     */
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (fuoriDa != 0 && SystemClock.elapsedRealtime() - fuoriDa >= DURATA_FUORI) {
+            finishActivity(RICHIESTA_CONDIVISIONE);
+        }
+        fuoriDa = 0;
+    }
+
+    /**
+     * L'app torna sullo schermo. Se la copia negli appunti è scaduta mentre era via e nessuno l'ha
+     * ancora svuotata (la sveglia di sistema può tardare: vedi programmaLaSvegliaDegliAppunti), si
+     * svuota adesso (audit del 27/11, E5).
+     */
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (appuntiDaSvuotare && SystemClock.elapsedRealtime() >= scadenzaAppunti) svuotaGliAppuntiSeSonoNostri();
+    }
+
     /**
      * Dice ad Android i file di Documents/Tascabile scritti dall'ultima volta (la prima volta
      * tutti), perché li metta nel suo indice: senza, non tutti ci finiscono (sul telefono
@@ -376,7 +422,7 @@ public class MainActivity extends GameActivity {
             // scelta. Con il solo EXTRA_STREAM il permesso arriva soltanto a quest'ultima.
             invio.setClipData(ClipData.newRawUri(null, uri));
             invio.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(Intent.createChooser(invio, titolo));
+            startActivityForResult(Intent.createChooser(invio, titolo), RICHIESTA_CONDIVISIONE);
         } catch (IllegalArgumentException e) {
             // Rust lo controlla già prima (righe::dentro_condivisi): se arriva qui, i due
             // controlli non vanno d'accordo.
@@ -384,6 +430,89 @@ public class MainActivity extends GameActivity {
         } catch (ActivityNotFoundException e) {
             nativeDiagnosi("condividi file: nessuna app per condividere (ActivityNotFoundException)");
         }
+    }
+
+    /**
+     * Quanti file al più si condividono insieme: lo stesso tetto del Rust (CONDIVISI_AL_MASSIMO
+     * in crates/platform/src/lib.rs), che li prepara.
+     */
+    private static final int MASSIMO_CONDIVISI = 50;
+
+    /**
+     * Chiamato da Rust sul thread principale: condivide più file insieme col foglio di sistema
+     * (ACTION_SEND_MULTIPLE). Il Rust li ha copiati in una sottocartella nuova di
+     * getCacheDir()/condivisi/; qui ognuno si ricontrolla sul percorso vero (coi collegamenti
+     * risolti), come per la stampa, e se uno sta fuori non parte niente. Gli URI vanno anche nel
+     * ClipData, come per un file solo: così il permesso di lettura arriva anche al foglio di
+     * sistema, non solo all'app scelta. Il tipo è quello comune ai file (tipoComune). Alla
+     * diagnosi solo il tipo dell'errore: i messaggi delle eccezioni hanno il percorso.
+     */
+    public void tascabileCondividiTanti(String[] percorsi, String titolo) {
+        if (percorsi == null || percorsi.length == 0 || percorsi.length > MASSIMO_CONDIVISI) {
+            nativeDiagnosi("condividi più file: numero di file fuori dal tetto, rifiutata");
+            return;
+        }
+        try {
+            File condivisi = condivisi();
+            ArrayList<Uri> elenco = new ArrayList<>();
+            String tipo = null;
+            for (String p : percorsi) {
+                File vero = dentroCondivisi(condivisi, new File(p));
+                if (vero == null) {
+                    nativeDiagnosi("condividi più file: fuori dalla cartella condivisi, rifiutata");
+                    return;
+                }
+                Uri u = FileProvider.getUriForFile(this, AUTORITA_CONDIVISIONE, vero);
+                elenco.add(u);
+                tipo = tipoComune(tipo, getContentResolver().getType(u));
+            }
+            Intent invio = new Intent(Intent.ACTION_SEND_MULTIPLE);
+            invio.setType(tipo);
+            invio.putParcelableArrayListExtra(Intent.EXTRA_STREAM, elenco);
+            ClipData clip = ClipData.newRawUri(null, elenco.get(0));
+            for (int i = 1; i < elenco.size(); i++) clip.addItem(new ClipData.Item(elenco.get(i)));
+            invio.setClipData(clip);
+            invio.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivityForResult(Intent.createChooser(invio, titolo), RICHIESTA_CONDIVISIONE);
+        } catch (IllegalArgumentException e) {
+            nativeDiagnosi("condividi più file: rifiutata dal FileProvider (IllegalArgumentException)");
+        } catch (ActivityNotFoundException e) {
+            nativeDiagnosi("condividi più file: nessuna app per condividere (ActivityNotFoundException)");
+        }
+    }
+
+    /**
+     * Il tipo che va bene per tutti i file condivisi insieme, aggiungendone uno di tipo `nuovo`
+     * a quelli di tipo `finora` (null all'inizio): lo stesso tipo se è uguale; per due immagini
+     * diverse "image/" seguito dall'asterisco; altrimenti l'asterisco da tutte e due le parti
+     * della barra, cioè qualunque file. Un tipo sconosciuto conta come application/octet-stream.
+     */
+    private static String tipoComune(String finora, String nuovo) {
+        if (nuovo == null) nuovo = "application/octet-stream";
+        if (finora == null || finora.equals(nuovo)) return nuovo;
+        int barra = finora.indexOf('/');
+        if (barra > 0 && nuovo.startsWith(finora.substring(0, barra + 1))) return finora.substring(0, barra) + "/*";
+        return "*/*";
+    }
+
+    /**
+     * Chiamato da Rust (segnala_ad_android) alla fine di un lavoro sui file: i file nuovi,
+     * spostati o eliminati vanno all'indice di Android, che mette i nuovi e toglie la voce di
+     * quelli che non ci sono più (piano del gestore dei file, regola 4; che lo faccia anche per un
+     * file eliminato è da provare sul telefono). Come segnalaIFileNuovi, su un thread suo. Quanti
+     * li dice già il Rust; alla diagnosi qui solo il tipo di un errore, mai i file.
+     */
+    public void tascabileSegnala(String[] percorsi) {
+        if (percorsi == null || percorsi.length == 0) return;
+        final String[] daSegnalare = percorsi.clone();
+        final Context contesto = getApplicationContext();
+        new Thread(() -> {
+            try {
+                MediaScannerConnection.scanFile(contesto, daSegnalare, null, null);
+            } catch (RuntimeException e) {
+                nativeDiagnosi("segnala: non riuscito (" + e.getClass().getSimpleName() + ")");
+            }
+        }, "tascabile-segnala").start();
     }
 
     /**
@@ -397,11 +526,13 @@ public class MainActivity extends GameActivity {
      * degli errori: i messaggi delle eccezioni possono avere il percorso.
      */
     public void tascabileStampa(String percorso, String nome) {
-        File file = new File(percorso);
         // Solo i PDF preparati dal Rust in cache/condivisi/: lo controlla già il Rust, qui di nuovo
         // sui percorsi veri (collegamenti risolti), prima di leggerlo e poi cancellarlo (controllo
-        // di Neon del 9/12/2026).
-        if (!dentroCondivisi(file)) {
+        // di Neon del 9/12/2026). Da qui in poi si usa solo il file vero, quello che ha passato il
+        // controllo: prima si controllava il percorso vero e si cancellava quello arrivato.
+        File condivisi = condivisi();
+        File file = dentroCondivisi(condivisi, new File(percorso));
+        if (file == null) {
             nativeDiagnosi("stampa: fuori dalla cartella condivisi, rifiutata");
             return;
         }
@@ -409,23 +540,48 @@ public class MainActivity extends GameActivity {
             PrintManager stampa = (PrintManager) getSystemService(Context.PRINT_SERVICE);
             if (stampa == null) {
                 nativeDiagnosi("stampa: il telefono non ha la stampa di sistema");
-                file.delete();
+                buttaIlCondiviso(file, condivisi);
                 return;
             }
-            stampa.print(nome, new AdattatoreStampa(file, nome), null);
+            stampa.print(nome, new AdattatoreStampa(file, condivisi, nome), null);
         } catch (RuntimeException e) {
             nativeDiagnosi("stampa: non partita (" + e.getClass().getSimpleName() + ")");
-            file.delete();
+            buttaIlCondiviso(file, condivisi);
         }
     }
 
-    /** Il file sta, coi collegamenti risolti, dentro getCacheDir()/condivisi/. */
-    private boolean dentroCondivisi(File file) {
+    /** getCacheDir()/condivisi/ coi collegamenti risolti, o null se non si riesce a leggerla. */
+    private File condivisi() {
         try {
-            String cartella = new File(getCacheDir(), "condivisi").getCanonicalPath() + File.separator;
-            return file.getCanonicalPath().startsWith(cartella);
+            return new File(getCacheDir(), "condivisi").getCanonicalFile();
         } catch (IOException e) {
-            return false;
+            return null;
+        }
+    }
+
+    /** Il file vero (coi collegamenti risolti) se sta dentro `condivisi`; se no null. */
+    private static File dentroCondivisi(File condivisi, File file) {
+        if (condivisi == null) return null;
+        try {
+            File vero = file.getCanonicalFile();
+            return vero.getPath().startsWith(condivisi.getPath() + File.separator) ? vero : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Toglie un file preparato in `condivisi` che non serve più, e la sua sottocartella se resta
+     * vuota (delete non tocca le piene). La cartella si toglie solo se è figlia di `condivisi`:
+     * mai una cartella qualunque. `file` è già quello vero (dentroCondivisi).
+     */
+    private static void buttaIlCondiviso(File file, File condivisi) {
+        if (!file.delete() && file.exists()) {
+            nativeDiagnosi("stampa: file temporaneo non cancellato, lo toglie la pulizia");
+        }
+        File cartella = file.getParentFile();
+        if (cartella != null && condivisi.equals(cartella.getParentFile())) {
+            cartella.delete();
         }
     }
 
@@ -437,11 +593,17 @@ public class MainActivity extends GameActivity {
      */
     private static final class AdattatoreStampa extends PrintDocumentAdapter {
         private final File file;
+        private final File condivisi;
         private final String nome;
         private final Handler principale = new Handler(Looper.getMainLooper());
+        /** Il thread che sta copiando il PDF verso la stampa, se c'è. Solo thread principale. */
+        private Thread copia;
+        /** La stampa è finita (onFinish): il thread che copia smette e non risponde più. */
+        private volatile boolean finita;
 
-        AdattatoreStampa(File file, String nome) {
+        AdattatoreStampa(File file, File condivisi, String nome) {
             this.file = file;
+            this.condivisi = condivisi;
             this.nome = nome;
         }
 
@@ -465,7 +627,7 @@ public class MainActivity extends GameActivity {
         @Override
         public void onWrite(PageRange[] quali, ParcelFileDescriptor destinazione, CancellationSignal annulla,
                             WriteResultCallback esito) {
-            new Thread(() -> {
+            Thread lavoro = new Thread(() -> {
                 // Prima si copia e si chiudono i file, poi si risponde al sistema, sul thread
                 // principale. Qualunque errore diventa onWriteFailed, mai un'app che si chiude.
                 String errore = null;
@@ -475,19 +637,25 @@ public class MainActivity extends GameActivity {
                     byte[] pezzo = new byte[64 * 1024];
                     int letti;
                     while ((letti = da.read(pezzo)) > 0) {
-                        if (annulla.isCanceled()) {
+                        if (annulla.isCanceled() || finita || Thread.currentThread().isInterrupted()) {
                             fermata = true;
                             break;
                         }
                         a.write(pezzo, 0, letti);
                     }
                 } catch (IOException | RuntimeException e) {
-                    errore = e.getClass().getSimpleName();
-                    nativeDiagnosi("stampa: file non copiato (" + errore + ")");
+                    // Una copia interrotta da chi ha annullato o chiuso la stampa non è un errore.
+                    if (annulla.isCanceled() || finita) {
+                        fermata = true;
+                    } else {
+                        errore = e.getClass().getSimpleName();
+                        nativeDiagnosi("stampa: file non copiato (" + errore + ")");
+                    }
                 }
                 final String fallita = errore;
                 final boolean annullata = fermata;
                 principale.post(() -> {
+                    if (finita) return;
                     if (fallita != null) {
                         esito.onWriteFailed(fallita);
                     } else if (annullata) {
@@ -496,19 +664,23 @@ public class MainActivity extends GameActivity {
                         esito.onWriteFinished(new PageRange[] { PageRange.ALL_PAGES });
                     }
                 });
-            }, "stampa").start();
+            }, "stampa");
+            copia = lavoro;
+            // Chi annulla la stampa ferma la copia anche se è ferma ad aspettare: come fa la
+            // stampa dei file di Android (PrintFileDocumentAdapter), che interrompe il suo thread.
+            annulla.setOnCancelListener(lavoro::interrupt);
+            lavoro.start();
         }
 
         @Override
         public void onFinish() {
-            File cartella = file.getParentFile();
-            if (!file.delete() && file.exists()) {
-                nativeDiagnosi("stampa: file temporaneo non cancellato, lo toglie la pulizia");
+            // Il thread che copia, se gira ancora, smette e non risponde più al sistema: il file
+            // gli sparisce da sotto (lo aveva già aperto, quindi nessun errore).
+            finita = true;
+            if (copia != null) {
+                copia.interrupt();
             }
-            // La sottocartella di questa stampa, se è rimasta vuota (delete non tocca le piene).
-            if (cartella != null) {
-                cartella.delete();
-            }
+            buttaIlCondiviso(file, condivisi);
         }
     }
 
@@ -738,7 +910,7 @@ public class MainActivity extends GameActivity {
         // Oggetto per chi la manda per posta.
         invio.putExtra(Intent.EXTRA_SUBJECT, titolo);
         try {
-            startActivity(Intent.createChooser(invio, titolo));
+            startActivityForResult(Intent.createChooser(invio, titolo), RICHIESTA_CONDIVISIONE);
         } catch (ActivityNotFoundException e) {
             nativeDiagnosi("condividi testo: nessuna app per condividere (ActivityNotFoundException)");
         }
@@ -762,8 +934,12 @@ public class MainActivity extends GameActivity {
         extra.putLong(SEGNO_APPUNTI, segnoAppunti);
         clip.getDescription().setExtras(extra);
         cm.setPrimaryClip(clip);
+        appuntiDaSvuotare = true;
+        processoDellaCopia = true;
+        scadenzaAppunti = SystemClock.elapsedRealtime() + DURATA_APPUNTI;
         principale.removeCallbacks(svuotaAppunti);
         principale.postDelayed(svuotaAppunti, DURATA_APPUNTI);
+        programmaLaSvegliaDegliAppunti();
     }
 
     /**
@@ -772,18 +948,83 @@ public class MainActivity extends GameActivity {
      * (revisione del 31/10, punto 6). In primo piano si controlla che sia ancora la nostra copia;
      * in secondo piano Android non lo lascia vedere e si svuota lo stesso, come fanno i gestori di
      * password.
+     *
+     * Audit del 27/11, E5: a contare i due minuti sono in tre. Il timer dell'app, che vale finché
+     * l'app è viva e il telefono è sveglio (il suo orologio si ferma quando il telefono dorme); una
+     * sveglia di sistema, che conta anche il sonno e resta se il processo muore; e il ritorno
+     * nell'app (onResume). Chi arriva per primo svuota e ferma gli altri.
      */
     private static final long DURATA_APPUNTI = 2 * 60 * 1000;
     private static final String SEGNO_APPUNTI = "it.tascabile.app.segno";
     private final Handler principale = new Handler(Looper.getMainLooper());
     private volatile long segnoAppunti;
-    private final Runnable svuotaAppunti = () -> {
+    /** C'è una nostra copia negli appunti che nessuno ha ancora svuotato. */
+    private static volatile boolean appuntiDaSvuotare;
+    /** La copia l'ha fatta questo processo: se è falso, il processo è rinato dopo la copia. */
+    private static volatile boolean processoDellaCopia;
+    /** Quando scade la copia, sull'orologio che conta anche il sonno (SystemClock.elapsedRealtime). */
+    private static volatile long scadenzaAppunti;
+    private final Runnable svuotaAppunti = this::svuotaGliAppuntiSeSonoNostri;
+
+    /**
+     * Svuota gli appunti se la copia è ancora la nostra, una volta sola: una seconda svuotata, più
+     * tardi, cancellerebbe quello che la persona ha copiato nel frattempo da un'altra app. Thread
+     * principale.
+     */
+    private void svuotaGliAppuntiSeSonoNostri() {
+        if (!appuntiDaSvuotare) return;
+        appuntiDaSvuotare = false;
+        principale.removeCallbacks(svuotaAppunti);
+        fermaLaSvegliaDegliAppunti();
         ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         if (cm == null) return;
         ClipDescription d = cm.getPrimaryClipDescription();
         if (d != null && (d.getExtras() == null || d.getExtras().getLong(SEGNO_APPUNTI, 0) != segnoAppunti)) return;
         cm.clearPrimaryClip();
-    };
+    }
+
+    /**
+     * La sveglia di sistema che svuota gli appunti fra due minuti. Sull'orologio che conta anche il
+     * sonno del telefono, ma senza svegliarlo: se dorme, suona appena si riaccende, e fino ad
+     * allora nessuno legge gli appunti. Non è esatta, quindi non chiede permessi: Android può
+     * farla tardare un poco. Una copia nuova sposta la sveglia (stesso PendingIntent).
+     */
+    private void programmaLaSvegliaDegliAppunti() {
+        AlarmManager sveglie = (AlarmManager) getSystemService(ALARM_SERVICE);
+        if (sveglie == null) return;
+        PendingIntent chi = PendingIntent.getBroadcast(this, 0, new Intent(this, SvuotaAppunti.class),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        sveglie.set(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + DURATA_APPUNTI, chi);
+    }
+
+    /** Toglie la sveglia degli appunti, se c'è: ha già svuotato qualcun altro. */
+    private void fermaLaSvegliaDegliAppunti() {
+        AlarmManager sveglie = (AlarmManager) getSystemService(ALARM_SERVICE);
+        if (sveglie == null) return;
+        PendingIntent chi = PendingIntent.getBroadcast(this, 0, new Intent(this, SvuotaAppunti.class),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_NO_CREATE);
+        if (chi != null) sveglie.cancel(chi);
+    }
+
+    /**
+     * Riceve la sveglia degli appunti (non esportato: la manda solo Android per conto nostro).
+     * Arriva anche con l'app in sottofondo e anche se il processo è morto dopo la copia: in quel
+     * caso Android lo fa rinascere per consegnarla. Se a svuotare ci ha già pensato questo
+     * processo, non fa niente. Con l'app in primo piano controlla che la copia sia nostra; in
+     * sottofondo Android non lo lascia vedere e si svuota lo stesso.
+     */
+    public static class SvuotaAppunti extends BroadcastReceiver {
+        @Override
+        public void onReceive(Context contesto, Intent intento) {
+            if (!appuntiDaSvuotare && processoDellaCopia) return;
+            appuntiDaSvuotare = false;
+            ClipboardManager cm = (ClipboardManager) contesto.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) return;
+            ClipDescription d = cm.getPrimaryClipDescription();
+            if (d != null && (d.getExtras() == null || !d.getExtras().containsKey(SEGNO_APPUNTI))) return;
+            cm.clearPrimaryClip();
+        }
+    }
 
     /** Al più tanti caratteri incollati: un testo vero, non un file. */
     private static final int MASSIMO_INCOLLA = 1_000_000;
@@ -868,14 +1109,28 @@ public class MainActivity extends GameActivity {
      * fanno toccare il punto sbagliato su password e firma (setHideOverlayWindows).
      */
     public void tascabileRiservata(boolean accesa) {
+        riservata = accesa;
         Window finestra = getWindow();
+        riservaLaFinestra(finestra, accesa);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            finestra.setHideOverlayWindows(accesa);
+        }
+        // Audit del 27/11, A3: anche lo schermo esterno della presentazione, se è aperto.
+        if (proiettore != null) {
+            riservaLaFinestra(proiettore.getWindow(), accesa);
+        }
+    }
+
+    /** La modalità riservata è accesa: vale anche per le finestre che nascono dopo (il proiettore). */
+    private boolean riservata;
+
+    /** FLAG_SECURE su una finestra, o via: nera negli screenshot e nelle registrazioni. */
+    private void riservaLaFinestra(Window finestra, boolean accesa) {
+        if (finestra == null) return;
         if (accesa) {
             finestra.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         } else {
             finestra.clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            finestra.setHideOverlayWindows(accesa);
         }
     }
 
@@ -978,6 +1233,9 @@ public class MainActivity extends GameActivity {
         immagine.setBackgroundColor(Color.BLACK);
         immagine.setScaleType(ImageView.ScaleType.FIT_CENTER);
         p.setContentView(immagine);
+        // In modalità riservata lo schermo esterno non si registra, come il telefono: il flag va
+        // messo prima che la finestra si mostri (audit del 27/11, A3).
+        riservaLaFinestra(p.getWindow(), riservata);
         try {
             p.show();
         } catch (RuntimeException e) {

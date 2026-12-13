@@ -60,6 +60,20 @@ pub fn testo_della_selezione(s: &Session) -> String {
     out
 }
 
+/// Il testo di tutto il corpo del documento come si legge, come [`testo_della_selezione`] con
+/// tutto scelto: senza il testo cancellato con le revisioni e senza quello nascosto, un paragrafo
+/// per riga, le celle di una riga di tabella separate da una tabulazione. Senza intestazioni, piè
+/// di pagina, note e commenti: è il testo che va a «Nascondi i dati personali» dell'app, e lì
+/// quello che non si legge nel documento non deve finire. Senza le righe vuote in fondo.
+pub fn testo_del_documento(s: &Session) -> String {
+    let mut out = String::new();
+    testo_dei_blocchi(&s.doc, &mut s.doc.body.iter().map(|b| &**b), &mut out, 0);
+    // Anche i paragrafi vuoti in fondo (dopo una tabella ce n'è sempre uno): non dicono niente.
+    let fine = out.trim_end_matches('\n').len();
+    out.truncate(fine);
+    out
+}
+
 /// Il testo delle celle delle righe `righe` che toccano le colonne della griglia `colonne` (estremi
 /// compresi, come `CellRange`): una riga di tabella per riga, le celle separate da tabulazioni.
 fn testo_delle_celle(doc: &Document, t: &Table, righe: (usize, usize), colonne: (usize, usize)) -> String {
@@ -1491,6 +1505,35 @@ mod test {
         e.s.run("select.all", &json!({})).unwrap();
         assert_eq!(testo_della_selezione(&e.s), "Relazione su paziente A\nRiga ");
         assert!(e.s.selected_text().contains("Mario"), "il testo del motore lo tiene: {:?}", e.s.selected_text());
+    }
+
+    #[test]
+    fn il_testo_del_documento_e_quello_che_si_legge() {
+        // Il testo per «Nascondi i dati personali»: tutto il corpo, senza le cancellazioni delle
+        // revisioni e senza il testo nascosto, con le celle delle tabelle.
+        let mut s = crate::prova::documento(&["Relazione su Zanzibar Rossi", "Riga due"]);
+        s.run("review.trackChanges", &json!({ "value": true })).unwrap();
+        s.run("select.range", &json!({ "anchor": Pos::body(0, 13), "focus": Pos::body(0, 27) })).unwrap();
+        s.run("text.insert", &json!({ "text": "paziente A", "raw": true })).unwrap();
+        s.run("review.trackChanges", &json!({ "value": false })).unwrap();
+        s.run("select.range", &json!({ "anchor": Pos::body(1, 5), "focus": Pos::body(1, 8) })).unwrap();
+        s.run("format.hidden", &json!({})).unwrap();
+        s.run("caret.set", &json!({ "pos": Pos::body(1, 8) })).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("insert.table", &json!({ "rows": 1, "cols": 2 })).unwrap();
+        for (i, n) in ["tel.", "335 1234567"].iter().enumerate() {
+            if i > 0 {
+                s.run("text.tab", &json!({})).unwrap();
+            }
+            s.run("text.insert", &json!({ "text": n, "raw": true })).unwrap();
+        }
+        let (selezione, sporco) = (s.sel.clone(), s.dirty);
+        let testo = testo_del_documento(&s);
+        assert_eq!((s.sel.clone(), s.dirty), (selezione, sporco), "leggerlo ha cambiato il documento");
+        assert!(testo.starts_with("Relazione su paziente A\nRiga \n"), "{testo:?}");
+        assert!(testo.contains("tel.\t335 1234567"), "{testo:?}");
+        assert!(!testo.contains("Zanzibar") && !testo.contains("due"), "{testo:?}");
+        assert!(!testo.ends_with('\n'), "{testo:?}");
     }
 
     #[test]

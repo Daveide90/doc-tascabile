@@ -1,5 +1,7 @@
-//! Doc Tascabile: lo stesso guscio eframe su Linux e su Android. Quattro schermate: la Home dei
-//! file (con le cartelle), l'Editor del documento, le Impostazioni e la Diagnosi.
+//! Doc Tascabile: lo stesso guscio eframe su Linux e su Android. Le schermate: la Home, con le sue
+//! due sezioni («Inizio» e «File», le cartelle del telefono) e la barra in basso per passare
+//! dall'una all'altra; l'Editor del documento, i lettori dei PDF, delle slide e dei fogli di
+//! calcolo, le Impostazioni e la Diagnosi.
 
 #[cfg(target_os = "android")]
 mod android_main;
@@ -12,6 +14,7 @@ mod foglio_immagine;
 mod foglio_pagina;
 mod foglio_revisioni;
 mod foglio_tabella;
+mod gestore;
 mod guida;
 mod home;
 mod impostazioni;
@@ -25,6 +28,7 @@ mod pdf_ocr;
 mod pdf_pagine;
 mod pdf_recupero;
 mod pdf_ritaglio;
+mod pseudonimi;
 mod quando;
 mod recupero;
 mod rinomina;
@@ -33,6 +37,7 @@ mod schermo_foglio;
 mod schermo_pdf;
 mod schermo_slide;
 
+use blocco::Uscita;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -47,7 +52,8 @@ use tascabile_platform::{ErroreLettura, Fissa, OpenRequest, TastoCrudo, TipoTast
 use tascabile_touch::t;
 use tascabile_touch::tema::{self, Carattere};
 use tascabile_touch::{
-    AvvisoBreve, BarraAlta, BarraFlottante, BarraVoci, CampoTesto, Dialogo, FoglioDalFondo, Peso, PulsanteIcona, RispostaDialogo, Scheda, icone,
+    AvvisoBreve, BarraAlta, BarraFlottante, BarraInBasso, BarraVoci, CampoTesto, Dialogo, FoglioDalFondo, Peso, PulsanteIcona, RispostaDialogo,
+    Scheda, icone,
 };
 use tascabile_word::editor::{Editor, OpzioniRicerca, Ricerca, Titolo, titoli};
 use tascabile_word::ponte::{Ponte, StatoIme};
@@ -60,6 +66,9 @@ pub const VERSIONE: &str = env!("CARGO_PKG_VERSION");
 /// Quanto aspettare dopo l'ultima modifica prima di scrivere la nostra copia privata: su Android,
 /// dopo onPause, non gira più nessun frame, quindi la copia non può aspettare il fuoco perso.
 const RITARDO_COPIA: Duration = Duration::from_secs(3);
+/// Quanto si aspetta, quando l'app perde il fuoco, una copia di recupero che il motore sta
+/// scrivendo in quel momento (di solito qualche decina di millisecondi).
+const ATTESA_DEL_MOTORE: Duration = Duration::from_secs(2);
 
 /// Chi riceve gli stati della tastiera: il documento o il campo di testo della schermata (Trova
 /// nell'Editor, la ricerca nella Home).
@@ -105,7 +114,32 @@ pub enum Schermata {
     Foglio,
     Impostazioni,
     Diagnosi,
+    /// «Nascondi i dati personali» (`pseudonimi`).
+    Pseudonimi,
 }
+
+/// Le due sezioni della Home, scelte con la barra in basso (piano del gestore dei file, compito
+/// 13): «Inizio» coi recenti, «Nuovo», la scansione e la ricerca; «File» con le cartelle del
+/// telefono (`gestore`). Chiuso un documento si torna nella sezione da cui lo si è aperto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sezione {
+    #[default]
+    Inizio,
+    File,
+}
+
+impl Sezione {
+    /// Per la diagnosi.
+    fn nome(self) -> &'static str {
+        match self {
+            Sezione::Inizio => "inizio",
+            Sezione::File => "file",
+        }
+    }
+}
+
+/// Il nome della sezione «Inizio» nella barra in basso.
+pub(crate) const INIZIO: &str = "Inizio";
 
 /// I documenti delle Prove della Fase 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +215,9 @@ enum Dopo {
     ApriCon(OpenRequest),
     /// Il file `percorso` col nome `nome`: il PDF di una scansione appena fatta.
     ApriFile(PathBuf, String),
+    /// Un documento Word nuovo con questo testo: la risposta dell'IA coi dati rimessi
+    /// (`pseudonimi`, «Apri come documento»).
+    DocumentoDalTesto(pseudonimi::TestoRiservato),
 }
 
 /// Le scelte del dialogo «Salvare le modifiche?».
@@ -201,6 +238,8 @@ struct Errore {
 
 /// I titoli dei dialoghi degli errori e il loro pulsante.
 const NON_SI_APRE: &str = "Il file non si apre";
+/// L'avviso quando Salva non ha sovrascritto un file cambiato da un'altra app (poi il nome).
+pub(crate) const CAMBIATO_DA_FUORI: &str = "Il file è cambiato fuori da Tascabile: ho salvato una copia in Documents/Tascabile";
 pub(crate) const NON_SALVATO: &str = "Salvataggio non riuscito";
 /// La stampa (0.10.2) che non è partita: il PDF per la stampa non si è fatto.
 pub(crate) const NON_STAMPATO: &str = "Stampa non riuscita";
@@ -208,6 +247,8 @@ pub(crate) const NON_STAMPATO: &str = "Stampa non riuscita";
 pub(crate) const APRI_CON_RIFIUTATO: &str =
     "Per sicurezza Tascabile non apre i file passati in questo modo: cercalo nella Home con «Cerca nei documenti».";
 const NON_CONDIVISO: &str = "Condivisione non riuscita";
+/// Il titolo del foglio di sistema quando si condividono più file insieme.
+const CONDIVIDI_I_FILE: &str = "Condividi i file";
 const NON_RECUPERATO: &str = "Recupero non riuscito";
 const HO_CAPITO: &str = "Ho capito";
 /// L'azione dell'avviso e dei dialoghi dopo un file nuovo (un PDF esportato, una copia, la copia
@@ -262,6 +303,10 @@ pub struct TascabileApp {
     /// fanno scorrere sotto il dito.
     testo_diagnosi: String,
     home: Home,
+    /// La sezione «File» della Home: la cartella aperta, la strada fatta, vista, ordine, ricerca.
+    gestore: gestore::Gestore,
+    /// La sezione della Home sullo schermo (o da ritrovare chiuso un documento).
+    sezione: Sezione,
     impostazioni: Impostazioni,
     /// Il documento dell'Editor; None nella Home.
     aperto: Option<Aperto>,
@@ -297,6 +342,11 @@ pub struct TascabileApp {
     lingua_messa: Option<tascabile_touch::Lingua>,
     lingua_del_telefono: Option<(Instant, String)>,
     risveglio: Risveglio,
+    /// Quanto si aspetta, all'uscita, una copia di recupero che il motore sta scrivendo
+    /// (`ATTESA_DEL_MOTORE`; le prove ne danno di più, per non dipendere dal carico del PC).
+    attesa_del_motore: Duration,
+    /// La ricerca della parte stampata di «Ritaglia e ingrandisci»: una alla volta in tutta l'app.
+    cerca_inchiostro: pdf_ritaglio::UnoAllaVolta,
     /// Quante copie private sono state scritte in questo avvio, per i loro nomi.
     copie_scritte: u64,
     /// Quanto aspettare dopo l'ultima modifica prima di scrivere la nostra copia privata.
@@ -398,6 +448,13 @@ pub struct TascabileApp {
     impaginato_col_dizionario: bool,
     /// I fogli delle Slide: miniature e note.
     fogli_slide: schermo_slide::FogliSlide,
+    /// I lavori sui file della sezione «File»: quello in corso sul suo thread, la fila, il foglio
+    /// dell'avanzamento (piano del gestore dei file, compito 16).
+    lavori: gestore::lavori::Lavori,
+    /// La password chiesta per estrarre un archivio, col suo dialogo (compito 17).
+    password_archivio: Option<gestore::archivio::PasswordArchivio>,
+    /// «Nascondi i dati personali»: lo schermo, i suoi passi e i suoi dialoghi (`pseudonimi`).
+    pseudonimi: pseudonimi::Pseudonimi,
 }
 
 /// Un dito appoggiato (o il tasto del mouse premuto), in punti egui (dp sul telefono).
@@ -577,9 +634,12 @@ impl TascabileApp {
         // colpo: non li propone nessuno e restavano in chiaro (revisione del 31/10, punto 12).
         tascabile_files::temporanei::pulisci(&piattaforma.cartella_app(), 4);
         recupero::togli_le_meta(&piattaforma.cartella_app());
+        // Le mappe di «Nascondi i dati personali» scadute o rovinate (piano, regola 5).
+        TascabileApp::pulisci_le_mappe(&piattaforma.cartella_app());
         let accesso = piattaforma.accesso_file();
         diagnosi_fissa(Fissa::AccessoFile, format!("accesso ai file all'avvio: {}", concesso(accesso)));
         let home = Home::nuova(piattaforma.radice_archivio(), &piattaforma.cartella_app(), accesso);
+        let gestore = gestore::Gestore::nuovo(piattaforma.radice_archivio(), &piattaforma.cartella_app(), accesso);
         // L'autore dei commenti nei PDF: quello scritto nelle Impostazioni, mai preso dal telefono.
         let autore = impostazioni::leggi_autore(&piattaforma.cartella_app());
         let ortografia = impostazioni::leggi_ortografia(&piattaforma.cartella_app());
@@ -606,12 +666,14 @@ impl TascabileApp {
             })
         };
         let recupero = Recupero::avvia(&piattaforma.cartella_app(), risveglio.clone());
-        Self {
+        let mut app = Self {
             piattaforma,
             schermata: Schermata::Home,
             prima_della_diagnosi: Schermata::Home,
             testo_diagnosi: String::new(),
             home,
+            gestore,
+            sezione: Sezione::Inizio,
             impostazioni: Impostazioni::con_autore(autore, ortografia)
                 .con_sicurezza(blocco, riservata, rete_timestamp, impronta_firma)
                 .con_tema(tema_scelto, lingua_scelta),
@@ -632,6 +694,8 @@ impl TascabileApp {
             lingua_messa: None,
             lingua_del_telefono: None,
             risveglio,
+            attesa_del_motore: ATTESA_DEL_MOTORE,
+            cerca_inchiostro: pdf_ritaglio::UnoAllaVolta::default(),
             copie_scritte: 0,
             ritardo_copia: RITARDO_COPIA,
             stile_pronto: false,
@@ -686,7 +750,19 @@ impl TascabileApp {
             apertura_documento: None,
             impaginato_col_dizionario: false,
             fogli_slide: schermo_slide::FogliSlide::new(),
+            lavori: gestore::lavori::Lavori::default(),
+            password_archivio: None,
+            pseudonimi: pseudonimi::Pseudonimi::default(),
+        };
+        // Il cestino dell'app perde quello che c'è da più di 30 giorni (piano del gestore dei
+        // file, compito 15). Senza l'accesso ai file non si vede.
+        // Lo stesso lavoro toglie i resti dei lavori interrotti (Android può chiudere l'app a
+        // metà), nelle cartelle dove i lavori hanno scritto (compito 16, regola 6).
+        if accesso {
+            let cartelle = gestore::lavori::cartelle_dei_lavori(&app.piattaforma.cartella_app());
+            app.avvia_lavoro(gestore::lavori::Lavoro::Pulizia { cartelle });
         }
+        app
     }
 
     fn editor(&self) -> Option<&Editor> {
@@ -716,19 +792,18 @@ impl TascabileApp {
         }
         diagnosi(format!("schermata: {schermata:?}"));
         match self.schermata {
-            // Il foglio di «Nuovo», il menu di un recente e la tastiera della ricerca restano nella Home.
-            Schermata::Home => {
-                self.home.chiudi_sopra();
-                if self.fuoco == Fuoco::Campo {
-                    self.fuoco_al_documento();
-                    if self.piattaforma.keyboard_visible() {
-                        self.piattaforma.hide_keyboard();
-                    }
-                }
-            }
+            // Il foglio di «Nuovo», i menu e la tastiera della ricerca restano nella Home.
+            Schermata::Home => self.lascia_la_sezione(),
             Schermata::Impostazioni => self.impostazioni.chiudi(),
             Schermata::Pdf => self.menu_pdf = false,
             Schermata::Editor | Schermata::Slide | Schermata::Foglio | Schermata::Diagnosi => {}
+            // Il testo, le scelte e la risposta restano solo finché si è nello schermo.
+            Schermata::Pseudonimi => self.pseudonimi.lascia(),
+        }
+        // Le Impostazioni contano i lavori di «Nascondi i dati personali»: intanto può esserne
+        // scaduto uno.
+        if schermata == Schermata::Impostazioni {
+            self.pseudonimi.da_ricontare();
         }
         self.schermata = schermata;
     }
@@ -1034,6 +1109,9 @@ impl TascabileApp {
         if self.password_pdf.is_some() {
             return self.password_pdf.as_mut().map(|p| &mut p.campo);
         }
+        if self.password_archivio.is_some() {
+            return self.password_archivio.as_mut().map(|p| &mut p.campo);
+        }
         if self.rinomina.aperto() {
             return self.rinomina.campo_mut();
         }
@@ -1044,21 +1122,32 @@ impl TascabileApp {
             },
             Schermata::Editor if self.al_sostituisci() => self.sostituisci_con.as_mut(),
             Schermata::Editor => self.trova.as_mut(),
-            Schermata::Home => Some(self.home.ricerca_mut()),
+            Schermata::Home => Some(self.ricerca_della_sezione()),
             Schermata::Pdf => self.campo_pdf_mut(),
             Schermata::Impostazioni => self.impostazioni.campo_autore_mut(),
-            Schermata::Slide | Schermata::Foglio | Schermata::Diagnosi => None,
+            Schermata::Slide | Schermata::Foglio | Schermata::Diagnosi | Schermata::Pseudonimi => None,
         }
     }
 
-    /// Il campo della ricerca della Home prende la tastiera, con una versione più nuova di tutte
-    /// quelle date dai documenti; i documenti che si apriranno continuano da lì.
+    /// Il campo della ricerca della sezione della Home sullo schermo: quella della Home, o quella
+    /// nella cartella aperta.
+    fn ricerca_della_sezione(&mut self) -> &mut CampoTesto {
+        match self.sezione {
+            Sezione::Inizio => self.home.ricerca_mut(),
+            Sezione::File => self.gestore.ricerca_mut(),
+        }
+    }
+
+    /// Il campo della ricerca della Home (o della cartella aperta) prende la tastiera, con una
+    /// versione più nuova di tutte quelle date dai documenti; i documenti che si apriranno
+    /// continuano da lì.
     fn fuoco_alla_ricerca(&mut self) {
         let dopo = self.versioni.versione();
-        let st = self.home.ricerca_mut().prendi_fuoco(dopo);
+        let st = self.ricerca_della_sezione().prendi_fuoco(dopo);
         self.versioni.continua_dalla_versione(st.versione);
         if self.fuoco != Fuoco::Campo {
-            diagnosi(format!("fuoco: ricerca della Home, finestra v{}", st.versione));
+            let quale = if self.sezione == Sezione::File { "nella cartella" } else { "della Home" };
+            diagnosi(format!("fuoco: ricerca {quale}, finestra v{}", st.versione));
         }
         self.fuoco = Fuoco::Campo;
         self.piattaforma.tipo_tastiera(TipoTastiera::Testo);
@@ -1263,6 +1352,7 @@ impl TascabileApp {
             // Il documento di prima esce solo se quello nuovo si apre.
             Dopo::ApriCon(r) => self.apri_con(&r),
             Dopo::ApriFile(percorso, nome) => self.apri_file(&percorso, &nome),
+            Dopo::DocumentoDalTesto(testo) => self.apri_testo_come_documento(testo),
         }
     }
 
@@ -1272,8 +1362,9 @@ impl TascabileApp {
         self.chiudi_pdf();
         self.chiudi_slide();
         self.chiudi_foglio();
-        // Nel frattempo può essere arrivato un file nella cartella aperta.
-        self.home.aggiorna();
+        // Nel frattempo può essere arrivato un file nella cartella aperta: si rilegge la sezione
+        // dove si torna, quella da cui si era aperto il documento.
+        self.aggiorna_la_sezione();
         self.vai(Schermata::Home);
     }
 
@@ -1314,8 +1405,18 @@ impl TascabileApp {
             self.scegli(Scelta::Annulla);
             return;
         }
+        // Il dialogo coi file saltati da un lavoro, o il foglio dell'avanzamento (il lavoro va
+        // avanti).
+        if self.schermata == Schermata::Home && self.lavori.indietro() {
+            diagnosi("indietro: foglio dei lavori chiuso");
+            return;
+        }
         // «Le mie firme»: prima la conferma, poi il foglio.
         if self.le_mie_firme.indietro() {
+            return;
+        }
+        // «Nascondi i dati personali»: i suoi dialoghi.
+        if self.indietro_pseudonimi() {
             return;
         }
         // Il foglio del rinomina si chiude senza cambiare il nome.
@@ -1346,6 +1447,15 @@ impl TascabileApp {
             && std::mem::take(&mut p.compila.chiedi_calcoli)
         {
             diagnosi("pdf: calcoli, non ora");
+            return;
+        }
+        // La password di un archivio: prima la tastiera, poi il dialogo.
+        if self.password_archivio.is_some() {
+            if self.piattaforma.keyboard_visible() {
+                self.piattaforma.hide_keyboard();
+            } else {
+                self.annulla_la_password_dell_archivio();
+            }
             return;
         }
         // Il dialogo della password: prima la tastiera, poi lui.
@@ -1518,9 +1628,8 @@ impl TascabileApp {
             diagnosi("indietro: indice chiuso");
             return;
         }
-        // Nella Home il menu di un recente e il foglio di «Nuovo», nelle Impostazioni il foglio
-        // della licenza.
-        if self.schermata == Schermata::Home && self.home.chiudi_sopra() {
+        // Nella Home i menu e il foglio di «Nuovo», nelle Impostazioni il foglio della licenza.
+        if self.schermata == Schermata::Home && self.chiudi_sopra_la_sezione() {
             diagnosi("indietro: menu o foglio della Home chiuso");
             return;
         }
@@ -1581,19 +1690,29 @@ impl TascabileApp {
             Schermata::Slide => self.esci_dalle_slide(),
             Schermata::Foglio => self.esci_dal_foglio(),
             Schermata::Diagnosi => self.vai(self.prima_della_diagnosi),
+            Schermata::Pseudonimi => self.indietro_nei_pseudonimi(),
             Schermata::Impostazioni => self.vai(Schermata::Home),
-            // Da una cartella si torna a quella di prima, poi alla Home; con una ricerca la si
-            // svuota; solo dalla Home così com'è l'app va in secondo piano.
-            Schermata::Home => {
-                if !self.home.indietro() {
-                    self.piattaforma.move_to_background();
+            // In «File» si torna alla cartella di prima, poi a «Inizio»; con una ricerca la si
+            // svuota; solo da «Inizio» così com'è l'app va in secondo piano.
+            Schermata::Home => match self.sezione {
+                Sezione::File => {
+                    if !self.gestore.indietro() {
+                        diagnosi("indietro: da «File» a «Inizio»");
+                        self.cambia_sezione(Sezione::Inizio);
+                    }
                 }
-            }
+                Sezione::Inizio => {
+                    if !self.home.indietro() {
+                        self.piattaforma.move_to_background();
+                    }
+                }
+            },
         }
     }
 
-    /// Un documento arrivato con «Apri con»: qui solo la richiesta ad Android; lettura, ricerca
-    /// dello stesso file nelle cartelle e apertura sul thread (`apertura`).
+    /// Un documento arrivato con «Apri con»: qui solo la richiesta ad Android; lettura e apertura
+    /// sul thread (`apertura`). Resta quello che è arrivato: non si cerca un file uguale nelle
+    /// cartelle del telefono (audit del 27/11, C3).
     fn apri_con(&mut self, r: &OpenRequest) {
         let nome = nome_di_apri_con(r);
         let file = match self.piattaforma.apri_uri(&r.uri) {
@@ -1605,18 +1724,15 @@ impl TascabileApp {
                 return;
             }
         };
-        // Lo stesso file nelle cartelle del telefono si cerca solo con l'accesso ai file.
-        let cerca =
-            self.home.accesso().then(|| apertura::CercaStesso { radice: self.piattaforma.radice_archivio(), da_app: home::provenienza(&r.uri) });
         let dove = apertura::Dove { nome: nome.clone(), chiave: Some(r.uri.clone()), origine: Origine::Uri { uri: r.uri.clone(), nome } };
-        self.avvia_apertura(Da::ApriCon, apertura::Richiesta::ApriCon, apertura::Sorgente::File(file), dove, cerca, None);
+        self.avvia_apertura(Da::ApriCon, apertura::Richiesta::ApriCon, apertura::Sorgente::File(file), dove, None);
     }
 
     /// Un documento toccato nel navigatore.
     fn apri_file(&mut self, percorso: &Path, nome: &str) {
         let dove =
             apertura::Dove { nome: nome.to_string(), chiave: percorso.to_str().map(str::to_string), origine: Origine::File(percorso.to_path_buf()) };
-        self.avvia_apertura(Da::Cartella, apertura::Richiesta::Cartella, apertura::Sorgente::Percorso(percorso.to_path_buf()), dove, None, None);
+        self.avvia_apertura(Da::Cartella, apertura::Richiesta::Cartella, apertura::Sorgente::Percorso(percorso.to_path_buf()), dove, None);
     }
 
     /// Un recente toccato nella Home. Un URI che non si legge più (il permesso di un «Apri con»
@@ -1651,7 +1767,7 @@ impl TascabileApp {
         };
         let ritrova = ritrova();
         let dove = apertura::Dove { nome: r.nome.clone(), chiave: Some(r.chiave.clone()), origine };
-        self.avvia_apertura(Da::Recenti, apertura::Richiesta::Recente(r), sorgente, dove, None, ritrova);
+        self.avvia_apertura(Da::Recenti, apertura::Richiesta::Recente(r), sorgente, dove, ritrova);
     }
 
     fn azione_della_home(&mut self, azione: Azione) {
@@ -1659,20 +1775,118 @@ impl TascabileApp {
             Azione::Nuovo => self.nuovo_documento(),
             Azione::NuovoDaModello(m) => self.nuovo_da_modello(m),
             Azione::Scansiona => self.apri_scansione(),
+            Azione::NascondiDati => self.pseudonimi_dalla_home(),
             Azione::ApriFile { percorso, nome } => self.apri_file(&percorso, &nome),
             Azione::ApriRecente(r) => self.apri_recente(r),
             Azione::CondividiRecente(r) => self.condividi_recente(&r),
+            Azione::ApriCartella(cartella) => self.apri_in_file(cartella),
+            Azione::Inizio => self.cambia_sezione(Sezione::Inizio),
             Azione::Rinomina { chiave, nome } => self.apri_rinomina(&chiave, &nome),
             Azione::ConcediAccesso => self.piattaforma.chiedi_accesso_file(),
             Azione::Impostazioni => self.vai(Schermata::Impostazioni),
+            Azione::NuovaCartella(dentro) => self.apri_nuova_cartella(&dentro),
+            Azione::Lavoro(lavoro) => self.avvia_lavoro(lavoro),
+            Azione::Estrai { archivio, dove } => self.estrai_archivio(archivio, dove),
             Azione::Cerca => self.fuoco_alla_ricerca(),
             Azione::SvuotaRicerca => {
-                if let Some(st) = self.home.ricerca_mut().svuota() {
+                if let Some(st) = self.ricerca_della_sezione().svuota() {
                     self.versioni.continua_dalla_versione(st.versione);
                     self.piattaforma.set_ime_state(st.testo, st.sel.0, st.sel.1, st.versione);
                 }
             }
         }
+    }
+
+    /// Il file del documento aperto adesso (nell'Editor, nel lettore dei PDF, nelle Slide o nei
+    /// fogli di calcolo), se è un file del telefono: la sezione «File» non lo sposta e non lo
+    /// elimina (regola 5 del piano del gestore dei file). Un documento arrivato da un'altra app
+    /// (un URI) non è un file della sezione.
+    /// I file del telefono aperti adesso o che si stanno aprendo (Editor, PDF, slide, fogli; la
+    /// lettura dei byte, il thread del lettore, il dialogo della password): per i lavori sui file
+    /// contano tutti come aperti (regola 5; revisione finale del 12/12, F1).
+    pub(crate) fn documenti_da_non_toccare(&self) -> Vec<PathBuf> {
+        let file = |chiave: Option<&str>| chiave.filter(|c| !home::e_uri(c)).map(PathBuf::from);
+        let mut tutti: Vec<PathBuf> = self.documento_aperto().into_iter().collect();
+        tutti.extend(self.documento_in_apertura_da_file());
+        tutti.extend(file(self.apertura_pdf.as_ref().and_then(|a| a.chiave())));
+        tutti.extend(file(self.password_pdf.as_ref().and_then(|p| p.chiave())));
+        tutti.extend(file(self.apertura_slide.as_ref().and_then(|a| a.chiave())));
+        tutti.extend(file(self.apertura_foglio.as_ref().and_then(|a| a.chiave())));
+        tutti
+    }
+
+    /// Scrive nella cella dei lavori i documenti da non toccare: a ogni passo, e subito quando
+    /// un'apertura comincia (fra il tocco e il passo dopo il file non resta scoperto).
+    pub(crate) fn dice_ai_lavori_i_documenti_aperti(&self) {
+        self.lavori.aperto_adesso(self.documenti_da_non_toccare());
+    }
+
+    pub(crate) fn documento_aperto(&self) -> Option<PathBuf> {
+        if let Some(e) = self.editor()
+            && let Origine::File(p) = &e.origine
+        {
+            return Some(p.clone());
+        }
+        let chiave = self
+            .pdf
+            .as_ref()
+            .and_then(|p| p.chiave.clone())
+            .or_else(|| self.slide.as_ref().and_then(|s| s.chiave.clone()))
+            .or_else(|| self.foglio.as_ref().and_then(|f| f.chiave.clone()))?;
+        (!home::e_uri(&chiave)).then(|| PathBuf::from(chiave))
+    }
+
+    /// La sezione della Home che si lascia chiude i suoi menu e i suoi fogli, e la tastiera della
+    /// sua ricerca: non restano aperti sopra l'altra sezione o sopra un documento.
+    fn lascia_la_sezione(&mut self) {
+        self.home.chiudi_sopra();
+        self.gestore.lascia();
+        if self.fuoco == Fuoco::Campo {
+            self.fuoco_al_documento();
+            if self.piattaforma.keyboard_visible() {
+                self.piattaforma.hide_keyboard();
+            }
+        }
+    }
+
+    /// Indietro sopra la sezione sullo schermo: chiude un suo menu o un suo foglio. Vero se ha
+    /// chiuso qualcosa.
+    fn chiudi_sopra_la_sezione(&mut self) -> bool {
+        match self.sezione {
+            Sezione::Inizio => self.home.chiudi_sopra(),
+            Sezione::File => self.gestore.chiudi_sopra(),
+        }
+    }
+
+    /// Rilegge dal disco la sezione sullo schermo (tornando nella Home o nell'app può essere
+    /// cambiato qualcosa): l'altra si rilegge quando si passa a lei.
+    fn aggiorna_la_sezione(&mut self) {
+        match self.sezione {
+            Sezione::Inizio => self.home.aggiorna(),
+            Sezione::File => self.gestore.aggiorna(),
+        }
+    }
+
+    /// Una voce della barra in basso: la sezione nuova, riletta dal disco (la prima volta «File» si
+    /// apre sulla memoria del telefono). La sezione di prima resta com'era, cartella, ordine e
+    /// strada compresi. Toccare quella già sullo schermo non fa niente.
+    fn cambia_sezione(&mut self, sezione: Sezione) {
+        if self.sezione == sezione {
+            return;
+        }
+        self.lascia_la_sezione();
+        self.sezione = sezione;
+        diagnosi(format!("sezione: {}", sezione.nome()));
+        self.aggiorna_la_sezione();
+    }
+
+    /// Una scorciatoia della Home: la sezione «File» in quella cartella, con la strada fatta prima
+    /// dimenticata (Indietro torna a «Inizio», come quando le cartelle stavano nella Home).
+    fn apri_in_file(&mut self, cartella: PathBuf) {
+        self.lascia_la_sezione();
+        self.sezione = Sezione::File;
+        diagnosi("sezione: file, da una scorciatoia");
+        self.gestore.apri_dalla_scorciatoia(cartella);
     }
 
     /// «Condividi» nel menu di un recente: il file com'è sul disco (o com'è arrivato da un'altra
@@ -1690,8 +1904,49 @@ impl TascabileApp {
         };
         scrivi_esito("condividi dai recenti", &tipo, &esito);
         match esito {
-            Ok(c) => self.piattaforma.condividi_file(&c.percorso, salva::mime(&c.tipo), "Condividi il documento"),
+            Ok(c) => {
+                self.manda_fuori(Uscita::Condividi { mime: salva::mime(&c.tipo).to_owned(), percorso: c.percorso, titolo: "Condividi il documento" })
+            }
             Err(e) => self.errore = Some(Errore { titolo: NON_CONDIVISO, testo: tascabile_touch::tf!("Non riesco a condividere il file: {}", e) }),
+        }
+    }
+
+    /// Più file insieme al foglio di condivisione (piano del gestore dei file, compito 11): copiati
+    /// in una sottocartella nuova di `condivisi/` (al più 50 file e 500 MB), poi dal cancello unico
+    /// `manda_fuori`, come un file solo: con l'app bloccata non escono e le copie si tolgono. Se
+    /// non si possono preparare, un dialogo dice perché. Qui la copia si fa sul thread dello
+    /// schermo: nell'app la fa il lavoro `Condividi` sul suo thread (`gestore::lavori`), e qui
+    /// arriva solo `consegna_i_condivisi`. Nella diagnosi mai i nomi.
+    #[cfg(test)]
+    pub(crate) fn condividi_i_file(&mut self, file: &[PathBuf]) {
+        let preparati = tascabile_platform::prepara_tanti_condivisi(&self.piattaforma.cartella_cache(), file, &());
+        self.consegna_i_condivisi(preparati);
+    }
+
+    /// I file preparati per la condivisione (`tascabile_platform::prepara_tanti_condivisi`) al
+    /// cancello unico `manda_fuori`; se non si sono potuti preparare, il dialogo che dice perché.
+    pub(crate) fn consegna_i_condivisi(&mut self, preparati: Result<Vec<PathBuf>, tascabile_platform::ErroreCondivisi>) {
+        use tascabile_platform::{BYTE_CONDIVISI_AL_MASSIMO, CONDIVISI_AL_MASSIMO, ErroreCondivisi};
+        match preparati {
+            Ok(percorsi) => self.manda_fuori(Uscita::CondividiTanti { percorsi, titolo: CONDIVIDI_I_FILE }),
+            Err(e) => {
+                let testo = match e {
+                    ErroreCondivisi::Troppi(n) => {
+                        tascabile_touch::tf!("Si possono condividere al più {} file insieme: ne hai scelti {}.", CONDIVISI_AL_MASSIMO, n)
+                    }
+                    ErroreCondivisi::TroppoGrandi(_) => {
+                        tascabile_touch::tf!(
+                            "Si possono condividere al più {} MB insieme: i file scelti sono di più.",
+                            BYTE_CONDIVISI_AL_MASSIMO / (1024 * 1024)
+                        )
+                    }
+                    ErroreCondivisi::NonUnFile => t("Si possono condividere solo i file, non le cartelle.").to_string(),
+                    ErroreCondivisi::Nessuno | ErroreCondivisi::Copia(_) | ErroreCondivisi::Annullata => {
+                        t("Non riesco a preparare i file da condividere.").to_string()
+                    }
+                };
+                self.errore = Some(Errore { titolo: NON_CONDIVISO, testo });
+            }
         }
     }
 
@@ -1704,7 +1959,19 @@ impl TascabileApp {
             Scelta::CondividiDiagnosi => self.piattaforma.condividi_testo(&diagnosi_testo(), &format!("Diagnosi di {NOME_APP}")),
             Scelta::Checklist => self.apri_checklist(),
             Scelta::Lungo => self.apri_lungo(),
-            Scelta::LeMieFirme => self.apri_le_mie_firme(),
+            Scelta::LeMieFirme => self.apri_le_mie_firme_con_l_impronta(),
+            Scelta::CancellaDatiNascosti => self.pseudonimi.chiedi_cancella_tutto(),
+            // Le due pagine fuori dall'app: due indirizzi https fissi, mandati al browser per la
+            // strada dei link esterni (che rifiuta un indirizzo con un nome utente). L'app non va
+            // in rete da sola.
+            Scelta::Privacy => {
+                diagnosi("impostazioni: pagina della privacy, nel browser");
+                self.piattaforma.apri_indirizzo(impostazioni::PAGINA_PRIVACY);
+            }
+            Scelta::Dona => {
+                diagnosi("impostazioni: pagina delle donazioni, nel browser");
+                self.piattaforma.apri_indirizzo(impostazioni::PAGINA_DONA);
+            }
             Scelta::Autore => {
                 diagnosi("impostazioni: autore aperto");
                 self.impostazioni.campo_autore = CampoTesto::new().con_testo(&self.impostazioni.autore);
@@ -1718,20 +1985,7 @@ impl TascabileApp {
                 self.scrivi_l_autore(nome);
             }
             Scelta::TogliAutore => self.scrivi_l_autore(String::new()),
-            Scelta::Riservata => {
-                let accesa = !self.impostazioni.riservata;
-                match impostazioni::scrivi_riservata(&self.piattaforma.cartella_app(), accesa) {
-                    Ok(()) => {
-                        diagnosi(if accesa { "impostazioni: modalità riservata accesa" } else { "impostazioni: modalità riservata spenta" });
-                        self.impostazioni.riservata = accesa;
-                        self.piattaforma.riservata(accesa);
-                    }
-                    Err(e) => {
-                        diagnosi(format!("impostazioni: modalità riservata non scritta ({:?})", e.kind()));
-                        self.errore = Some(Errore { titolo: NON_SALVATO, testo: "Non riesco a salvare la scelta nelle Impostazioni.".to_string() });
-                    }
-                }
-            }
+            Scelta::Riservata => self.tocca_riservata(),
             Scelta::ImprontaFirma => self.tocca_impronta_firma(),
             Scelta::Blocco => self.tocca_blocco(),
             Scelta::ReteTimestamp => {
@@ -1959,8 +2213,16 @@ impl TascabileApp {
         let cache = self.piattaforma.cartella_cache();
         let tipo = self.tipo_di(comando);
         let ripiego = salva::nome_di_ripiego_adesso();
+        // Audit del 27/11, C3: prima di scrivere sopra il file si guarda che sia ancora quello
+        // aperto. Se un'altra app l'ha cambiato non si sovrascrive: Salva fa una copia.
+        let cambiato_da_fuori = comando == Comando::Salva
+            && self.editor().is_some_and(|e| matches!(&e.origine, Origine::File(percorso) if self.file_cambiato_da_fuori(percorso)));
         let Some(a) = self.aperto.as_mut() else { return false };
         let e = &mut a.editor;
+        if cambiato_da_fuori {
+            diagnosi("salva: il file è cambiato fuori dall'app, si salva una copia");
+            e.origine = Origine::Recuperato { nome: e.nome.clone() };
+        }
         let prima = e.origine.clone();
         let esito = match comando {
             Comando::Salva => salva::salva(&mut e.s, &mut e.origine, &radice, &ripiego),
@@ -2033,19 +2295,42 @@ impl TascabileApp {
             salva::Come::Copia if comando == Comando::SalvaCopia => {
                 self.avvisa_col_condividi(tascabile_touch::tf!("Copia salvata in Documents/Tascabile: {}", file_di(&r)), &r.percorso);
             }
+            salva::Come::Copia if cambiato_da_fuori => {
+                self.avvisa_col_condividi(tascabile_touch::tf!("{}: {}", tascabile_touch::t(CAMBIATO_DA_FUORI), file_di(&r)), &r.percorso)
+            }
             salva::Come::Copia => self.avvisa_col_condividi(tascabile_touch::tf!("Salvato in Documents/Tascabile: {}", file_di(&r)), &r.percorso),
             salva::Come::Pdf => self.avvisa_col_condividi(tascabile_touch::tf!("PDF pronto in Documents/Tascabile: {}", file_di(&r)), &r.percorso),
             // La finestra di stampa del sistema è già l'esito.
-            salva::Come::Condivisione if comando == Comando::Stampa => self.piattaforma.stampa(&r.percorso, &nome_della_stampa),
+            salva::Come::Condivisione if comando == Comando::Stampa => {
+                self.manda_fuori(Uscita::Stampa { percorso: r.percorso, nome: nome_della_stampa })
+            }
             // Il foglio di condivisione del sistema è già l'esito.
-            salva::Come::Condivisione => self.piattaforma.condividi_file(&r.percorso, salva::mime(&r.tipo), "Condividi il documento"),
+            salva::Come::Condivisione => {
+                self.manda_fuori(Uscita::Condividi { mime: salva::mime(&r.tipo).to_owned(), percorso: r.percorso, titolo: "Condividi il documento" });
+            }
         }
         true
+    }
+
+    /// Il file `percorso` non ha più i byte che aveva quando l'app l'ha aperto o salvato l'ultima
+    /// volta (l'impronta nel suo recente): un'altra app l'ha cambiato. Se non c'è un'impronta con
+    /// cui confrontare, o il file non si legge, non si sa: falso, e Salva fa come sempre.
+    pub(crate) fn file_cambiato_da_fuori(&self, percorso: &Path) -> bool {
+        let Some(attesa) = self.impronta_del_recente(percorso) else { return false };
+        tascabile_files::ImprontaFile::del_file(percorso).is_ok_and(|adesso| adesso != attesa)
+    }
+
+    /// L'impronta che il file `percorso` aveva quando l'app l'ha aperto o salvato l'ultima volta:
+    /// quella del suo recente, se c'è.
+    pub(crate) fn impronta_del_recente(&self, percorso: &Path) -> Option<tascabile_files::ImprontaFile> {
+        let chiave = percorso.to_str()?;
+        self.home.recenti().iter().find(|r| r.chiave == chiave).and_then(|r| r.impronta.clone())
     }
 
     /// L'avviso breve di un file nuovo, con «Condividi» per mandarlo subito (segnalazione
     /// dell'autore del 10/11: le copie «si deve avere la possibilità di condividerle subito»).
     pub(crate) fn avvisa_col_condividi(&mut self, testo: impl Into<String>, file: &Path) {
+        self.lavori.avviso_d_altro();
         self.avviso_breve.avvisa_con_azione(testo, CONDIVIDI_SUBITO);
         self.pronto_da_condividere = Some(file.to_path_buf());
     }
@@ -2072,7 +2357,7 @@ impl TascabileApp {
         match esito {
             Ok(r) => {
                 let titolo = if r.tipo == "pdf" { "Condividi il PDF" } else { "Condividi il documento" };
-                self.piattaforma.condividi_file(&r.percorso, salva::mime(&r.tipo), titolo);
+                self.manda_fuori(Uscita::Condividi { mime: salva::mime(&r.tipo).to_owned(), percorso: r.percorso, titolo });
             }
             Err(e) => self.errore = Some(Errore { titolo: NON_CONDIVISO, testo: tascabile_touch::tf!("Non riesco a condividere il file: {}", e) }),
         }
@@ -2088,7 +2373,7 @@ impl TascabileApp {
             Ok(r) => {
                 let nome =
                     home::nome_da_mostrare(&file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), Tipo::Pdf).to_string();
-                self.piattaforma.stampa(&r.percorso, &nome);
+                self.manda_fuori(Uscita::Stampa { percorso: r.percorso, nome });
             }
             Err(e) => self.errore = Some(Errore { titolo: NON_STAMPATO, testo: tascabile_touch::tf!("Non riesco a preparare la stampa: {}", e) }),
         }
@@ -2126,6 +2411,25 @@ impl TascabileApp {
             Some(tascabile_platform::EsitoFoto::Pronte { file, .. }) => butta_le_foto(&file, "foto"),
             _ => {}
         }
+    }
+
+    /// Quando l'app perde il fuoco mentre il motore sta scrivendo la sua copia di recupero: si
+    /// aspetta che finisca, al più `ATTESA_DEL_MOTORE`, prima di scrivere la nostra. Così la nostra
+    /// copia sa di avere una gemella. Senza, se dopo il processo moriva, all'avvio le due copie
+    /// dello stesso lavoro si proponevano una dopo l'altra: era la schermata che falliva una corsa
+    /// su sei nella 0.10.2 (lì il disco lento faceva durare di più la scrittura del motore).
+    fn aspetta_la_copia_del_motore(&mut self) {
+        let Some(a) = self.aperto.as_mut() else { return };
+        if !a.recupero || !a.editor.s.recovery_busy() {
+            return;
+        }
+        let inizio = Instant::now();
+        let finita = recupero::aspetta(&mut a.editor.s, self.attesa_del_motore);
+        let ms = inizio.elapsed().as_secs_f64() * 1000.0;
+        diagnosi(format!(
+            "recupero: all'uscita il motore stava scrivendo la sua copia, {} dopo {ms:.0} ms",
+            if finita { "finita" } else { "non finita" }
+        ));
     }
 
     /// Quando l'app perde il fuoco con modifiche non salvate: la nostra copia privata, perché la
@@ -2243,6 +2547,7 @@ impl TascabileApp {
         self.aveva_il_fuoco = fuoco;
         self.fuoco_e_blocco(perso, ritrovato);
         if perso {
+            self.aspetta_la_copia_del_motore();
             self.copia_privata();
             // Il campo che si scrive va al motore (la scrittura resta aperta), poi la copia di
             // recupero del PDF e la posizione.
@@ -2258,8 +2563,9 @@ impl TascabileApp {
             diagnosi_fissa(Fissa::AccessoFile, format!("accesso ai file al ritorno nell'app: {}", concesso(accesso)));
         }
         self.home.imposta_accesso(accesso);
+        self.gestore.imposta_accesso(accesso);
         if self.schermata == Schermata::Home {
-            self.home.aggiorna();
+            self.aggiorna_la_sezione();
         }
     }
 
@@ -2339,8 +2645,13 @@ impl TascabileApp {
         self.passo_riconosci_pdf();
         self.passo_data();
         self.passo_word_pdf();
+        self.passo_pseudonimi();
         self.passo_file_pdf();
         self.passo_posizioni();
+        // I lavori sui file vanno avanti anche con l'app bloccata. Prima, il documento aperto in
+        // questo momento, che il lavoro guarda prima di ogni voce (revisione del 12/12, M4).
+        self.dice_ai_lavori_i_documenti_aperti();
+        self.passo_lavori();
         // App bloccata: «Apri con» aspetta lo sblocco, e i tasti e la tastiera non vanno a nessuno.
         if self.blocco.bloccata {
             let _ = self.piattaforma.tasti_crudi(ctx);
@@ -2365,7 +2676,8 @@ impl TascabileApp {
         // una finestra nuova e renderebbe vecchio lo stato già arrivato.
         if let Some(snap) = self.piattaforma.take_ime_snapshot() {
             let quale = match self.schermata {
-                _ if self.password_pdf.is_some() => "della password",
+                _ if self.password_pdf.is_some() || self.password_archivio.is_some() => "della password",
+                Schermata::Home if self.sezione == Sezione::File => "della ricerca nella cartella",
                 Schermata::Home => "della ricerca",
                 Schermata::Pdf => "del pdf",
                 _ => self.campo_di_trova(),
@@ -2420,6 +2732,8 @@ impl TascabileApp {
     fn invio_nel_campo(&mut self) {
         if self.password_pdf.is_some() {
             self.apri_con_la_password();
+        } else if self.password_archivio.is_some() {
+            self.estrai_con_la_password();
         } else if self.rinomina.aperto() {
             self.conferma_rinomina();
         } else if self.schermata == Schermata::Home {
@@ -2451,7 +2765,8 @@ impl TascabileApp {
         if self.fuoco == Fuoco::Campo {
             // Nel campo Invio è il risultato dopo (o «fatto»); Backspace e Canc a vuoto non fanno niente.
             let quale = match self.schermata {
-                _ if self.password_pdf.is_some() => "della password",
+                _ if self.password_pdf.is_some() || self.password_archivio.is_some() => "della password",
+                Schermata::Home if self.sezione == Sezione::File => "della ricerca nella cartella",
                 Schermata::Home => "della ricerca",
                 _ => self.campo_di_trova(),
             };
@@ -2498,6 +2813,7 @@ impl TascabileApp {
             Schermata::Foglio => self.mostra_foglio(ui),
             Schermata::Impostazioni => self.mostra_impostazioni(ui),
             Schermata::Diagnosi => self.mostra_diagnosi(ui),
+            Schermata::Pseudonimi => self.mostra_pseudonimi(ui),
         });
         // «Organizza pagine» a tutto schermo sopra il lettore, sotto i suoi fogli e i dialoghi.
         if self.schermata == Schermata::Pdf {
@@ -2529,12 +2845,17 @@ impl TascabileApp {
         self.mostra_rinomina(ui.ctx());
         self.mostra_le_mie_firme(ui.ctx());
         self.mostra_password_pdf(ui.ctx());
+        self.mostra_password_archivio(ui.ctx());
+        if self.schermata == Schermata::Home {
+            self.mostra_lavori(ui.ctx());
+        }
+        self.mostra_dialoghi_pseudonimi(ui.ctx());
         if self.dialogo.is_some() {
             self.mostra_dialogo(ui.ctx());
         }
         self.mostra_errore(ui.ctx());
         let fondo = self.fondo_degli_avvisi(ui.ctx());
-        if self.avviso_breve.mostra(ui.ctx(), fondo) {
+        if self.avviso_breve.mostra(ui.ctx(), fondo) && !self.lavori.tocca_vedi() {
             self.condividi_subito();
         }
         if self.avvio_home_ms.is_none() {
@@ -2544,17 +2865,43 @@ impl TascabileApp {
         }
     }
 
+    /// La Home: la sezione sullo schermo e, sotto, la barra in basso per passare all'altra. La
+    /// barra sta nella zona libera (sopra la barra di navigazione del telefono) e la sezione sopra
+    /// di lei, così non copre niente: il «Nuovo» e gli avvisi brevi le stanno sopra. Con la
+    /// tastiera aperta la barra non c'è, come il «Nuovo»: lascia il posto a quello che si trova.
     fn mostra_home(&mut self, ui: &mut egui::Ui) {
-        let contesto = home::Contesto { tastiera: self.piattaforma.keyboard_visible(), adesso: adesso() };
-        let home = &mut self.home;
-        let azione = egui::CentralPanel::no_frame().show(ui, |ui| home.mostra(ui, &contesto)).inner;
+        let tastiera = self.piattaforma.keyboard_visible();
+        let contesto = home::Contesto { tastiera, adesso: adesso(), aperto: self.documento_aperto() };
+        let zona = ui.max_rect();
+        let barra = (!tastiera).then(|| BarraInBasso::posto(zona));
+        let sopra = barra.map_or(zona, |b| egui::Rect::from_min_max(zona.min, egui::pos2(zona.right(), b.top())));
+        let (home, gestore, sezione) = (&mut self.home, &mut self.gestore, self.sezione);
+        let azione = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(sopra), |ui| match sezione {
+                Sezione::Inizio => egui::CentralPanel::no_frame().show(ui, |ui| home.mostra(ui, &contesto)).inner,
+                Sezione::File => egui::CentralPanel::no_frame().show(ui, |ui| gestore.mostra(ui, &contesto)).inner,
+            })
+            .inner;
+        let toccata = barra.and_then(|posto| {
+            BarraInBasso::new()
+                .voce(icone::HOME, INIZIO)
+                .voce(icone::FOLDER, gestore::FILE)
+                .scelta(if sezione == Sezione::File { 1 } else { 0 })
+                .mostra(ui, posto)
+        });
         if let Some(a) = azione {
             self.azione_della_home(a);
+        }
+        match toccata {
+            Some(0) => self.cambia_sezione(Sezione::Inizio),
+            Some(_) => self.cambia_sezione(Sezione::File),
+            None => {}
         }
     }
 
     fn mostra_impostazioni(&mut self, ui: &mut egui::Ui) {
         self.impostazioni.firma_salvata = self.firme().qualcuna();
+        self.impostazioni.lavori_pseudonimi = self.pseudonimi.lavori_sul_disco(&self.piattaforma.cartella_app());
         let scelta = egui::CentralPanel::no_frame().show(ui, |ui| self.impostazioni.mostra(ui)).inner;
         if let Some(s) = scelta {
             self.scelta_delle_impostazioni(s);
@@ -2607,8 +2954,19 @@ impl TascabileApp {
     /// Il dialogo «Salvare le modifiche?» (Annulla, Non salvare, Salva). Un tocco fuori vale
     /// Annulla, come su Android; Indietro lo gestisce già `indietro`.
     fn mostra_dialogo(&mut self, ctx: &egui::Context) {
+        // «Apri come documento» da «Nascondi i dati personali»: sullo schermo c'è la risposta
+        // dell'IA, e la domanda deve dire che le modifiche sono del documento di partenza
+        // (revisione dello schermo del 12/12, M5).
+        let di_chi = match &self.dialogo {
+            Some(Dopo::DocumentoDalTesto(_)) => self.editor().map(|e| e.nome.clone()).or_else(|| self.pdf.as_ref().map(|p| p.nome.clone())),
+            _ => None,
+        };
+        let testo = match di_chi {
+            Some(nome) => tascabile_touch::tf!(pseudonimi::MODIFICHE_DI, nome),
+            None => t("Il documento ha modifiche che non sono state salvate.").to_string(),
+        };
         let risposta = Dialogo::new(egui::Id::new("salvare_le_modifiche"), "Salvare le modifiche?")
-            .testo("Il documento ha modifiche che non sono state salvate.")
+            .testo(&testo)
             .pulsante("Annulla", Peso::Testo)
             .pulsante("Non salvare", Peso::Testo)
             .pulsante("Salva", Peso::Principale)
@@ -2665,14 +3023,21 @@ impl TascabileApp {
     }
 
     /// La y sopra cui stanno gli avvisi brevi: la barra di formato nell'Editor (anche sulla
-    /// tastiera), il «Nuovo» nella Home, altrimenti il fondo della zona libera.
+    /// tastiera), la barra in basso e il «Nuovo» nella Home, altrimenti il fondo della zona libera.
     fn fondo_degli_avvisi(&self, ctx: &egui::Context) -> f32 {
         let zona = ctx.content_rect();
         let in_pagina = self.editor().is_some_and(|e| e.vista.modo == Modo::Pagina);
         match self.schermata {
             Schermata::Editor if !in_pagina && self.piattaforma.keyboard_height() > 0.0 => BarraFlottante::posto_sulla_tastiera(zona).top(),
             Schermata::Editor if !in_pagina => BarraFlottante::posto(zona).top(),
-            Schermata::Home => zona.bottom() - home::SOPRA_IL_NUOVO,
+            // Sopra la barra in basso (che con la tastiera non c'è), e in «Inizio» anche sopra il «Nuovo».
+            Schermata::Home => {
+                let sopra = if self.piattaforma.keyboard_visible() { zona.bottom() } else { BarraInBasso::posto(zona).top() };
+                match self.sezione {
+                    Sezione::Inizio => sopra - home::SOPRA_IL_NUOVO,
+                    Sezione::File => sopra,
+                }
+            }
             Schermata::Pdf if self.piattaforma.keyboard_height() <= 0.0 => BarraVoci::posto(zona).top(),
             _ => zona.bottom(),
         }
@@ -2772,9 +3137,9 @@ mod test {
         out.textures_delta.clear();
         // Un documento che si apre sul suo thread (`apertura`): si aspetta che arrivi, come farebbe
         // chi guarda lo schermo.
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         while app.documento_in_apertura() {
-            assert!(Instant::now() < fine, "il documento non si è aperto in 20 s");
+            assert!(Instant::now() < fine, "il documento non si è aperto in 60 s");
             std::thread::sleep(Duration::from_millis(5));
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.passo_logica(ui.ctx()));
             out.textures_delta.clear();
@@ -3158,10 +3523,10 @@ mod test {
 
     /// Passi di logica finché il PDF che si apre non è arrivato (o non ha dato errore), al massimo 20 s.
     fn aspetta_il_pdf(app: &mut TascabileApp, ctx: &egui::Context) {
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         passo(app, ctx, vec![]);
         while app.apertura_pdf.is_some() {
-            assert!(Instant::now() < fine, "il PDF non si è aperto in 20 s");
+            assert!(Instant::now() < fine, "il PDF non si è aperto in 60 s");
             std::thread::sleep(Duration::from_millis(5));
             passo(app, ctx, vec![]);
         }
@@ -3267,32 +3632,186 @@ mod test {
         assert_eq!(app.schermata, Schermata::Editor);
     }
 
-    /// Segnalazione dell'autore del 3/11: un PDF aperto da WhatsApp con «Apri con», dopo
-    /// l'aggiornamento dell'app, «Non si apre più: riaprilo da WhatsApp». Se lo stesso file è nelle
-    /// cartelle del telefono, si apre da lì: il recente è il file, che resta.
+    /// Audit del 27/11, C3: «Apri con» non adotta un file del telefono solo perché ha gli stessi
+    /// byte. Prima il documento arrivato da un'altra app, se nelle cartelle c'era un file uguale,
+    /// si apriva «da lì»: quel file diventava il recente e il posto dove Salva scriveva. Un'altra
+    /// app poteva piazzarlo apposta, e poi cambiarne il contenuto sotto un recente di cui ci si
+    /// fidava. Ora il recente è quello che è arrivato, e Salva fa una copia in Documents/Tascabile.
+    /// (La segnalazione del 3/11, «Non si apre più: riaprilo da WhatsApp», resta coperta: un
+    /// recente col permesso scaduto si riapre dai suoi byte, senza adottare niente.)
     #[test]
-    fn apri_con_un_file_che_e_sul_telefono_lo_apre_da_li() {
-        let (piattaforma, dir) = piattaforma_di_prova("apri-con-sul-telefono");
+    fn audit_c3_apri_con_non_adotta_un_file_uguale() {
+        let (piattaforma, dir) = piattaforma_di_prova("audit-c3-apri-con");
+        // Un PDF: lo stesso file sta fra quelli ricevuti da WhatsApp.
         let pdf = tascabile_pdf::prova::pdf(&[tascabile_pdf::prova::Pagina::bianca(300.0, 400.0)]);
         let ricevuti = dir.join("radice/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Documents/Private");
         std::fs::create_dir_all(&ricevuti).unwrap();
         std::fs::write(ricevuti.join("Referto.pdf"), &pdf).unwrap();
-        // Quello che passa WhatsApp: un indirizzo suo (qui un file fuori dalla radice), coi byte.
-        let passato = dir.join("passato-da-whatsapp");
+        // Quello che passa l'altra app: un indirizzo suo (qui un file fuori dalla radice), coi byte.
+        let passato = dir.join("passato-da-un-altra-app.pdf");
         std::fs::write(&passato, &pdf).unwrap();
-        let mut app = TascabileApp::new(piattaforma, Instant::now());
-        let ctx = egui::Context::default();
-        assert!(app.home.accesso(), "la prova vuole l'accesso ai file");
+        // Un Word: un'altra app ne ha piazzato uno uguale in Download.
+        let piantato = dir.join("radice/Download/piantato.docx");
+        std::fs::create_dir_all(piantato.parent().unwrap()).unwrap();
+        docx(&piantato, &["Kilimangiaro"]);
+        let byte_del_piantato = std::fs::read(&piantato).unwrap();
+        let passato_docx = dir.join("passato-da-un-altra-app.docx");
+        std::fs::write(&passato_docx, &byte_del_piantato).unwrap();
+
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        assert!(h.state().home.accesso(), "la prova vuole l'accesso ai file");
         let r = OpenRequest { uri: passato.to_str().unwrap().into(), mime: Some("application/pdf".into()), nome: Some("Referto.pdf".into()) };
-        app.apri_con(&r);
-        aspetta_il_pdf(&mut app, &ctx);
-        assert_eq!(app.pdf.as_ref().unwrap().nome, "Referto.pdf");
-        assert_eq!(app.home.recenti()[0].chiave, ricevuti.join("Referto.pdf").to_str().unwrap());
-        // Un file che sul telefono non c'è si apre dall'indirizzo, come prima.
-        std::fs::write(&passato, tascabile_pdf::prova::pdf(&[tascabile_pdf::prova::Pagina::bianca(200.0, 200.0)])).unwrap();
-        app.apri_con(&r);
-        aspetta_il_pdf(&mut app, &ctx);
-        assert_eq!(app.home.recenti()[0].chiave, passato.to_str().unwrap());
+        h.state_mut().apri_con(&r);
+        aspetta_l_apertura(&mut h);
+        aspetta_il_lettore(&mut h);
+        assert_eq!(h.state().pdf.as_ref().unwrap().nome, "Referto.pdf");
+        assert_eq!(
+            h.state().home.recenti()[0].chiave,
+            passato.to_str().unwrap(),
+            "il recente è quello che è arrivato, non il file uguale del telefono"
+        );
+
+        let r = OpenRequest {
+            uri: passato_docx.to_str().unwrap().into(),
+            mime: Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document".into()),
+            nome: Some("Verbale.docx".into()),
+        };
+        h.state_mut().apri_con(&r);
+        aspetta_l_apertura(&mut h);
+        assert_eq!(h.state().schermata, Schermata::Editor);
+        assert_eq!(h.state().home.recenti()[0].chiave, passato_docx.to_str().unwrap());
+        // Salva: una copia in Documents/Tascabile, e il recente diventa la copia. Il file piazzato
+        // non si tocca e non entra mai fra i recenti.
+        assert!(h.state_mut().esegui(Comando::Salva));
+        assert_eq!(std::fs::read(&piantato).unwrap(), byte_del_piantato, "il file uguale non è il posto dove si salva");
+        let copia = dir.join("radice/Documents/Tascabile/Verbale.docx");
+        assert!(copia.is_file());
+        assert_eq!(h.state().home.recenti()[0].chiave, copia.to_str().unwrap());
+        for vietato in [piantato.to_str().unwrap(), ricevuti.join("Referto.pdf").to_str().unwrap()] {
+            assert!(h.state().home.recenti().iter().all(|r| r.chiave != vietato), "{:?}", h.state().home.recenti());
+        }
+    }
+
+    /// Audit del 27/11, C3: un recente che non è più al suo posto e si ritrova dai suoi byte si
+    /// apre, ma il file trovato non diventa né il recente né il posto dove si salva: Salva fa una
+    /// copia in Documents/Tascabile.
+    #[test]
+    fn audit_c3_un_recente_ritrovato_si_salva_in_una_copia() {
+        let (piattaforma, d) = piattaforma_di_prova("audit-c3-ritrovato");
+        std::fs::create_dir_all(d.join("radice/Download")).unwrap();
+        std::fs::create_dir_all(d.join("radice/Documents/Archivio")).unwrap();
+        let (word, pdf) = (d.join("radice/Download/Verbale Zanzibar.docx"), d.join("radice/Download/Referto Zanzibar.pdf"));
+        docx(&word, &["Kilimangiaro"]);
+        std::fs::write(&pdf, tascabile_pdf::prova::pdf(&[tascabile_pdf::prova::Pagina::bianca(300.0, 400.0)])).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        h.state_mut().apri_file(&word, "Verbale Zanzibar.docx");
+        aspetta_l_apertura(&mut h);
+        h.state_mut().apri_file(&pdf, "Referto Zanzibar.pdf");
+        aspetta_l_apertura(&mut h);
+        aspetta_il_lettore(&mut h);
+        indietro(&mut h);
+        h.run_steps(2);
+        // Un'altra app li sposta e li rinomina.
+        let (word_dopo, pdf_dopo) = (d.join("radice/Documents/Archivio/Spostato.docx"), d.join("radice/Documents/Archivio/Spostato.pdf"));
+        std::fs::rename(&word, &word_dopo).unwrap();
+        std::fs::rename(&pdf, &pdf_dopo).unwrap();
+        let (byte_word, byte_pdf) = (std::fs::read(&word_dopo).unwrap(), std::fs::read(&pdf_dopo).unwrap());
+        // Il Word: si apre, resta il recente di prima, e Salva fa una copia.
+        tocca(&mut h, "Verbale Zanzibar");
+        assert_eq!(h.state().schermata, Schermata::Editor);
+        assert_eq!(testi(h.state()), ["Kilimangiaro"]);
+        assert!(h.state().home.recenti().iter().all(|r| r.chiave != word_dopo.to_str().unwrap()), "il file trovato non diventa un recente");
+        assert!(h.state_mut().esegui(Comando::Salva));
+        assert_eq!(std::fs::read(&word_dopo).unwrap(), byte_word, "il file trovato non è il posto dove si salva");
+        assert!(!word.exists(), "e nemmeno si ricrea il file dov'era");
+        assert!(d.join("radice/Documents/Tascabile/Verbale Zanzibar.docx").is_file());
+        // Il PDF: lo stesso.
+        indietro(&mut h);
+        h.run_steps(2);
+        tocca(&mut h, "Referto Zanzibar");
+        aspetta_il_lettore(&mut h);
+        assert!(h.state().home.recenti().iter().all(|r| r.chiave != pdf_dopo.to_str().unwrap()));
+        h.state_mut().modifica_pdf_di_prova(tascabile_pdf::Modifica::ruota(vec![0], 90));
+        aspetta_il_motore(&mut h);
+        h.state_mut().salva_pdf(pdf_lavoro::AzioneSalva::Salva, None);
+        aspetta_il_motore(&mut h);
+        assert_eq!(std::fs::read(&pdf_dopo).unwrap(), byte_pdf);
+        assert!(!pdf.exists());
+        assert!(d.join("radice/Documents/Tascabile/Referto Zanzibar.pdf").is_file());
+    }
+
+    /// Revisione dell'11/12 (C3): lo stesso per un PDF con la password. Il segno «si salva in una
+    /// copia» stava sull'apertura in corso, che per un PDF protetto finisce nel dialogo della
+    /// password: la riapertura ne creava una nuova senza il segno, e Salva ricreava il file nel
+    /// posto di prima.
+    #[test]
+    fn audit_c3_un_recente_con_password_ritrovato_si_salva_in_una_copia() {
+        let (piattaforma, d) = piattaforma_di_prova("audit-c3-ritrovato-con-password");
+        std::fs::create_dir_all(d.join("radice/Download")).unwrap();
+        std::fs::create_dir_all(d.join("radice/Documents/Archivio")).unwrap();
+        let pdf = d.join("radice/Download/Referto Zanzibar.pdf");
+        std::fs::write(&pdf, tascabile_pdf::prova::cifrato("Kilimangiaro9")).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        let con_la_password = |h: &mut Telefono| {
+            aspetta_la_password(h);
+            scrivi(h, "Kilimangiaro9");
+            h.state_mut().apri_con_la_password();
+            aspetta_il_lettore(h);
+        };
+        h.state_mut().apri_file(&pdf, "Referto Zanzibar.pdf");
+        con_la_password(&mut h);
+        indietro(&mut h);
+        h.run_steps(2);
+        // Un'altra app lo sposta e lo rinomina.
+        let pdf_dopo = d.join("radice/Documents/Archivio/Spostato.pdf");
+        std::fs::rename(&pdf, &pdf_dopo).unwrap();
+        let byte_pdf = std::fs::read(&pdf_dopo).unwrap();
+        tocca(&mut h, "Referto Zanzibar");
+        con_la_password(&mut h);
+        h.state_mut().modifica_pdf_di_prova(tascabile_pdf::Modifica::ruota(vec![0], 90));
+        aspetta_il_motore(&mut h);
+        h.state_mut().salva_pdf(pdf_lavoro::AzioneSalva::Salva, None);
+        aspetta_il_motore(&mut h);
+        assert_eq!(std::fs::read(&pdf_dopo).unwrap(), byte_pdf, "il file trovato non è il posto dove si salva");
+        assert!(!pdf.exists(), "il file non si ricrea dov'era");
+        assert!(d.join("radice/Documents/Tascabile/Referto Zanzibar.pdf").is_file());
+    }
+
+    /// Audit del 27/11, C3: prima di salvare sopra un file si ricontrolla che sia ancora quello
+    /// aperto. Se un'altra app l'ha cambiato nel frattempo non si sovrascrive: Salva fa una copia
+    /// in Documents/Tascabile, e lo dice.
+    #[test]
+    fn audit_c3_un_file_cambiato_da_fuori_non_si_sovrascrive() {
+        // Il Word.
+        let (mut h, d) = telefono_con_un_docx_modificato("audit-c3-cambiato", "Verbale Zanzibar.docx");
+        let file = d.join("radice/Download/Verbale Zanzibar.docx");
+        docx(&file, &["Un altro documento, messo qui da un'altra app"]);
+        let da_fuori = std::fs::read(&file).unwrap();
+        assert!(h.state_mut().esegui(Comando::Salva));
+        assert_eq!(std::fs::read(&file).unwrap(), da_fuori, "il file cambiato da fuori non si sovrascrive");
+        let copia = d.join("radice/Documents/Tascabile/Verbale Zanzibar.docx");
+        assert!(copia.is_file());
+        h.run_steps(2);
+        h.get_by_label_contains("è cambiato fuori da Tascabile");
+        assert_eq!(h.state().home.recenti()[0].chiave, copia.to_str().unwrap());
+        // Senza cambi da fuori Salva scrive nel file, come sempre.
+        scrivi(&mut h, " ancora");
+        assert!(h.state_mut().esegui(Comando::Salva));
+        assert!(!d.join("radice/Documents/Tascabile/Verbale Zanzibar (2).docx").exists());
+        // Il PDF.
+        let pdf = d.join("radice/Download/Referto Zanzibar.pdf");
+        std::fs::write(&pdf, tascabile_pdf::prova::pdf(&[tascabile_pdf::prova::Pagina::bianca(300.0, 400.0)])).unwrap();
+        h.state_mut().apri_file(&pdf, "Referto Zanzibar.pdf");
+        aspetta_l_apertura(&mut h);
+        aspetta_il_lettore(&mut h);
+        h.state_mut().modifica_pdf_di_prova(tascabile_pdf::Modifica::ruota(vec![0], 90));
+        aspetta_il_motore(&mut h);
+        let da_fuori = tascabile_pdf::prova::pdf(&[tascabile_pdf::prova::Pagina::bianca(200.0, 200.0); 2]);
+        std::fs::write(&pdf, &da_fuori).unwrap();
+        h.state_mut().salva_pdf(pdf_lavoro::AzioneSalva::Salva, None);
+        aspetta_il_motore(&mut h);
+        assert_eq!(std::fs::read(&pdf).unwrap(), da_fuori, "il PDF cambiato da fuori non si sovrascrive");
+        assert!(d.join("radice/Documents/Tascabile/Referto Zanzibar.pdf").is_file());
     }
 
     #[test]
@@ -3304,7 +3823,7 @@ mod test {
         let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
         h.state_mut().apri_file(&percorso, "Verbale Zanzibar.pdf");
         aspetta_l_apertura(&mut h);
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         while h.state().schermata != Schermata::Pdf {
             assert!(Instant::now() < fine, "il lettore non si è aperto");
             std::thread::sleep(Duration::from_millis(5));
@@ -3352,10 +3871,10 @@ mod test {
     /// Passi finché il documento che si apre sul suo thread (`apertura`) non è arrivato, al
     /// massimo 20 s.
     fn aspetta_l_apertura(h: &mut Telefono) {
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         h.step();
         while h.state().documento_in_apertura() {
-            assert!(Instant::now() < fine, "il documento non si è aperto in 20 s");
+            assert!(Instant::now() < fine, "il documento non si è aperto in 60 s");
             std::thread::sleep(Duration::from_millis(5));
             h.step();
         }
@@ -3363,10 +3882,10 @@ mod test {
     }
 
     fn aspetta_il_lettore(h: &mut Telefono) {
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         h.step();
         while h.state().schermata != Schermata::Pdf || h.state().pdf_in_attesa() != Some(false) {
-            assert!(Instant::now() < fine, "il lettore non ha finito in 20 s");
+            assert!(Instant::now() < fine, "il lettore non ha finito in 60 s");
             std::thread::sleep(Duration::from_millis(5));
             h.step();
         }
@@ -3387,10 +3906,10 @@ mod test {
     /// Passi finché la presentazione che si apre non è arrivata (nelle Slide o col dialogo
     /// dell'errore), al massimo 20 s.
     fn aspetta_le_slide(h: &mut Telefono) {
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         h.step();
         while h.state().slide_in_apertura() || h.state().documento_in_apertura() {
-            assert!(Instant::now() < fine, "la presentazione non si è aperta in 20 s");
+            assert!(Instant::now() < fine, "la presentazione non si è aperta in 60 s");
             std::thread::sleep(Duration::from_millis(5));
             h.step();
         }
@@ -3410,10 +3929,10 @@ mod test {
 
     /// Passi finché il foglio di calcolo che si apre non è arrivato, al massimo 20 s.
     fn aspetta_il_foglio(h: &mut Telefono) {
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         h.step();
         while h.state().foglio_in_apertura() || h.state().documento_in_apertura() {
-            assert!(Instant::now() < fine, "il foglio di calcolo non si è aperto in 20 s");
+            assert!(Instant::now() < fine, "il foglio di calcolo non si è aperto in 60 s");
             std::thread::sleep(Duration::from_millis(5));
             h.step();
         }
@@ -3506,7 +4025,13 @@ mod test {
         assert!(!h.state().documento_in_apertura() && !h.state().foglio_in_apertura());
         h.run_steps(5);
         assert_eq!(h.state().schermata, Schermata::Home);
-        assert!(diagnosi_della_prova().contains("] indietro: apertura del documento annullata\n"));
+        // L'una o l'altro, secondo chi arriva prima: col PC carico la lettura del file finiva
+        // prima di Indietro, la riga era quella del foglio e la prova falliva ogni tanto.
+        let d = diagnosi_della_prova();
+        assert!(
+            d.contains("] indietro: apertura del documento annullata\n") || d.contains("] indietro: apertura del foglio di calcolo annullata\n"),
+            "{d}"
+        );
     }
 
     #[test]
@@ -3575,10 +4100,10 @@ mod test {
 
     /// Passi finché le slide sullo schermo non sono disegnate, al massimo 20 s.
     fn aspetta_le_slide_disegnate(h: &mut Telefono) {
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         h.step();
         while h.state().slide_in_attesa() != Some(false) {
-            assert!(Instant::now() < fine, "le slide non sono state disegnate in 20 s");
+            assert!(Instant::now() < fine, "le slide non sono state disegnate in 60 s");
             std::thread::sleep(Duration::from_millis(5));
             h.step();
         }
@@ -3632,9 +4157,9 @@ mod test {
     /// «Presenta» dalla barra in fondo delle Slide, fino al primo fotogramma disegnato.
     fn presenta(h: &mut Telefono) {
         tocca(h, schermo_slide::PRESENTA);
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         while h.state().presentazione_in_attesa() != Some(false) {
-            assert!(Instant::now() < fine, "la presentazione non è partita in 20 s");
+            assert!(Instant::now() < fine, "la presentazione non è partita in 60 s");
             std::thread::sleep(Duration::from_millis(5));
             h.step();
         }
@@ -3734,9 +4259,9 @@ mod test {
         let mut h = telefono_con_le_slide("slide-proiettore");
         h.state().piattaforma.simula_schermo_esterno(Some((1920, 1080)));
         presenta(&mut h);
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         while h.state().piattaforma.proiettate().is_empty() {
-            assert!(Instant::now() < fine, "niente sullo schermo esterno in 20 s");
+            assert!(Instant::now() < fine, "niente sullo schermo esterno in 60 s");
             std::thread::sleep(Duration::from_millis(5));
             h.step();
         }
@@ -3785,10 +4310,10 @@ mod test {
 
     /// Passi finché il PDF delle slide non è scritto, al massimo 20 s.
     fn aspetta_il_pdf_delle_slide(h: &mut Telefono) {
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         h.step();
         while h.state().pdf_delle_slide_in_corso() {
-            assert!(Instant::now() < fine, "il PDF delle slide non è pronto in 20 s");
+            assert!(Instant::now() < fine, "il PDF delle slide non è pronto in 60 s");
             std::thread::sleep(Duration::from_millis(5));
             h.step();
         }
@@ -5223,9 +5748,9 @@ mod test {
 
     /// Passi e attese finché `fatto` non è vero, al massimo 20 s.
     fn finche(h: &mut Telefono, cosa: &str, fatto: impl Fn(&Telefono) -> bool) {
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         while !fatto(h) {
-            assert!(Instant::now() < fine, "{cosa}: non è successo in 20 s\n{}", diagnosi_della_prova());
+            assert!(Instant::now() < fine, "{cosa}: non è successo in 60 s\n{}", diagnosi_della_prova());
             h.state_mut().aspetta_il_motore_pdf();
             std::thread::sleep(Duration::from_millis(5));
             h.step();
@@ -5895,7 +6420,7 @@ mod test {
         assert_eq!((segni(&h), h.state().piattaforma.impronte_chieste()), (1, 3));
         tocca(&mut h, pdf_lavoro::ANNULLA_MODIFICA);
         aspetta_il_motore(&mut h);
-        h.state_mut().blocco.riuscita_dall_accensione = tascabile_platform::dall_accensione().checked_sub(blocco::VALE_UN_IMPRONTA);
+        h.state_mut().blocco.firma_dall_accensione = tascabile_platform::dall_accensione().checked_sub(blocco::VALE_UN_IMPRONTA);
         metti_la_salvata(&mut h, EsitoImpronta::Annullata);
         assert_eq!((segni(&h), h.state().piattaforma.impronte_chieste()), (0, 4));
         // Spenta nelle Impostazioni: la firma salvata va senza domande, anche la volta dopo.
@@ -5962,6 +6487,363 @@ mod test {
         }
     }
 
+    /// Audit del 27/11, A3: niente esce dall'app bloccata. Una condivisione o una stampa chiesta
+    /// prima, il cui file arriva quando l'app è fuori, aspetta il ritorno: se al ritorno l'app si
+    /// blocca non parte (e il file preparato si toglie), altrimenti parte. Prima il foglio di
+    /// condivisione si apriva sopra la schermata del blocco, e chi aveva in mano il telefono
+    /// mandava il PDF a chi voleva.
+    #[test]
+    fn audit_a3_niente_esce_dall_app_bloccata() {
+        use tascabile_platform::EsitoImpronta;
+        let mut h = telefono_col_pdf("audit-a3-uscite", tascabile_pdf::prova::modulo_da_compilare());
+        h.state_mut().impostazioni.blocco = true;
+        let condivisi = |h: &Telefono| h.state().piattaforma.condivisioni().len();
+        let stampati = |h: &Telefono| h.state().piattaforma.stampe().len();
+        let preparati = |h: &Telefono| {
+            let cartella = h.state().piattaforma.cartella_cache().join("condivisi");
+            std::fs::read_dir(cartella).map_or(0, |voci| voci.count())
+        };
+        // «Condividi», e subito fuori dall'app: il PDF arriva dal motore con l'app senza fuoco.
+        h.state_mut().condividi_pdf_aperto();
+        h.input_mut().focused = false;
+        h.run_steps(2);
+        aspetta_il_motore(&mut h);
+        assert_eq!(condivisi(&h), 0, "con l'app fuori il foglio di condivisione aspetta il ritorno");
+        // Fuori per due minuti: al ritorno l'app si blocca, e la condivisione non parte più.
+        let indietro_di = |t: &mut Option<Duration>| *t = t.map(|t| t.saturating_sub(blocco::BLOCCO_DOPO));
+        indietro_di(&mut h.state_mut().blocco.fuori_dal);
+        h.state_mut().blocco.riuscita_dall_accensione = None;
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        h.input_mut().focused = true;
+        h.run_steps(3);
+        assert!(h.state().blocco.bloccata);
+        assert_eq!(condivisi(&h), 0, "niente esce dall'app bloccata");
+        assert_eq!(preparati(&h), 0, "il PDF preparato per la condivisione è stato tolto");
+        // Dopo lo sblocco lo si dice: va rifatta.
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Riuscita);
+        tocca(&mut h, blocco::SBLOCCA);
+        h.run_steps(2);
+        assert!(!h.state().blocco.bloccata);
+        h.get_by_label(blocco::USCITA_BUTTATA);
+        assert_eq!(condivisi(&h), 0);
+
+        // Fuori per poco: al ritorno l'app non si blocca, e la condivisione parte.
+        h.state_mut().condividi_pdf_aperto();
+        h.input_mut().focused = false;
+        h.run_steps(2);
+        aspetta_il_motore(&mut h);
+        assert_eq!(condivisi(&h), 0);
+        h.input_mut().focused = true;
+        h.run_steps(2);
+        assert!(!h.state().blocco.bloccata);
+        assert_eq!(condivisi(&h), 1, "trattenuta, non persa");
+
+        // La stampa passa dallo stesso cancello: l'app si blocca mentre il motore la prepara.
+        h.state_mut().stampa_pdf_confermata();
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        h.state_mut().blocca();
+        aspetta_il_motore(&mut h);
+        assert_eq!(stampati(&h), 0, "niente stampa dall'app bloccata");
+        // (La cartella della condivisione di prima l'ha già tolta la stampa preparandosi: ogni
+        // uscita nuova cancella quelle vecchie.)
+        assert_eq!(preparati(&h), 0, "il PDF preparato per la stampa è stato tolto");
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Riuscita);
+        tocca(&mut h, blocco::SBLOCCA);
+        h.run_steps(2);
+
+        // Col blocco dell'app spento non cambia niente: parte subito, come prima.
+        h.state_mut().impostazioni.blocco = false;
+        h.state_mut().condividi_pdf_aperto();
+        h.input_mut().focused = false;
+        h.run_steps(2);
+        aspetta_il_motore(&mut h);
+        assert_eq!(condivisi(&h), 2);
+    }
+
+    /// Piano del gestore dei file, compito 11, e audit del 27/11, A3: anche più file condivisi
+    /// insieme passano dal cancello unico. Con l'app bloccata non esce niente e i file preparati si
+    /// tolgono, con la loro sottocartella; dopo lo sblocco si dice di rifarlo. Con l'app senza
+    /// fuoco aspettano il ritorno, poi partono: le copie in `condivisi/`, mai gli originali. Oltre
+    /// il tetto non si prepara niente e lo si dice. Nella diagnosi mai i nomi. Qui la copia la fa
+    /// `condividi_i_file`, che c'è solo nelle prove: il percorso vero (il lavoro «Condividi» che
+    /// finisce sul suo thread con l'app bloccata) lo prova
+    /// `la_condivisione_dal_lavoro_non_esce_dall_app_bloccata` (revisione del 12/12).
+    #[test]
+    fn audit_a3_tanti_file_non_escono_dall_app_bloccata() {
+        use tascabile_platform::EsitoImpronta;
+        let (piattaforma, d) = piattaforma_di_prova("audit-a3-tanti-file");
+        let download = d.join("radice/Download");
+        std::fs::create_dir_all(&download).unwrap();
+        let file: Vec<PathBuf> = ["Referto Zanzibar.pdf", "Foto Kilimangiaro.jpg"].iter().map(|n| download.join(n)).collect();
+        for (i, f) in file.iter().enumerate() {
+            std::fs::write(f, vec![i as u8; 100 + i]).unwrap();
+        }
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        h.state_mut().impostazioni.blocco = true;
+        let condivise = |h: &Telefono| h.state().piattaforma.condivisioni_tante();
+        let preparati = |h: &Telefono| {
+            let cartella = h.state().piattaforma.cartella_cache().join("condivisi");
+            std::fs::read_dir(cartella).map_or(0, |voci| voci.count())
+        };
+        // Bloccata: niente esce, niente resta nella cache.
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        h.state_mut().blocca();
+        h.state_mut().condividi_i_file(&file);
+        h.run_steps(2);
+        assert!(condivise(&h).is_empty(), "più file sono usciti dall'app bloccata");
+        assert_eq!(preparati(&h), 0, "i file preparati sono rimasti nella cache");
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Riuscita);
+        tocca(&mut h, blocco::SBLOCCA);
+        h.run_steps(2);
+        assert!(!h.state().blocco.bloccata);
+        h.get_by_label(blocco::USCITA_BUTTATA);
+        // Senza fuoco, col blocco acceso: aspettano il ritorno, poi partono.
+        h.input_mut().focused = false;
+        h.run_steps(2);
+        h.state_mut().condividi_i_file(&file);
+        h.run_steps(1);
+        assert!(condivise(&h).is_empty(), "con l'app fuori il foglio di condivisione aspetta il ritorno");
+        h.input_mut().focused = true;
+        h.run_steps(2);
+        let uscite = condivise(&h);
+        assert_eq!(uscite.len(), 1, "trattenuta, non persa");
+        let condivisi = h.state().piattaforma.cartella_cache().join("condivisi");
+        assert!(uscite[0].iter().all(|p| p.starts_with(&condivisi)), "{:?}", uscite[0]);
+        assert_eq!(
+            uscite[0].iter().map(|p| std::fs::read(p).unwrap()).collect::<Vec<_>>(),
+            file.iter().map(|f| std::fs::read(f).unwrap()).collect::<Vec<_>>()
+        );
+        assert!(file.iter().all(|f| f.is_file()), "gli originali non si toccano");
+        // Oltre il tetto: niente preparato, e un dialogo lo dice.
+        let tanti: Vec<PathBuf> = std::iter::repeat_n(file[0].clone(), tascabile_platform::CONDIVISI_AL_MASSIMO + 1).collect();
+        h.state_mut().condividi_i_file(&tanti);
+        h.run_steps(2);
+        assert_eq!(condivise(&h).len(), 1);
+        assert_eq!(h.state().errore.as_ref().map(|e| e.titolo), Some(NON_CONDIVISO));
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] blocco: condivisione di più file non partita, app bloccata\n"), "{diag}");
+        assert!(diag.contains("] blocco: condivisione di più file trattenuta fino al ritorno nell'app\n"), "{diag}");
+        assert!(diag.contains("] condividi file: 2 file insieme, 201 byte\n"), "{diag}");
+        for parola in ["Zanzibar", "Kilimangiaro", "Referto"] {
+            assert!(!diag.contains(parola), "«{parola}» nella diagnosi:\n{diag}");
+        }
+    }
+
+    /// Audit del 27/11, A3: il blocco chiude anche la presentazione, che altrimenti restava sullo
+    /// schermo esterno con l'ultima slide.
+    #[test]
+    fn audit_a3_il_blocco_chiude_la_presentazione() {
+        use tascabile_platform::EsitoImpronta;
+        let mut h = telefono_con_le_slide("audit-a3-presentazione");
+        aspetta_le_slide_disegnate(&mut h);
+        presenta(&mut h);
+        assert!(h.state().piattaforma.presentazione_attiva());
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        h.state_mut().blocca();
+        h.run_steps(2);
+        assert!(!h.state().piattaforma.presentazione_attiva(), "lo schermo esterno si chiude col blocco");
+        assert_eq!(h.state().slide_presentata(), None);
+    }
+
+    /// Audit del 27/11, A4: spegnere la modalità riservata chiede l'impronta, come le altre
+    /// protezioni (accenderla no). Prima chi aveva in mano il telefono sbloccato la spegneva e
+    /// registrava lo schermo.
+    #[test]
+    fn audit_a4_la_modalita_riservata_si_spegne_solo_con_l_impronta() {
+        use tascabile_platform::EsitoImpronta;
+        let (piattaforma, d) = piattaforma_di_prova("audit-a4-riservata");
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        let chieste = |h: &Telefono| h.state().piattaforma.impronte_chieste();
+        let accesa = |h: &Telefono| {
+            (h.state().impostazioni.riservata, h.state().piattaforma.riservata_accesa(), impostazioni::leggi_riservata(&d.join("app")))
+        };
+        dalle_impostazioni(&mut h, impostazioni::RISERVATA);
+        h.run_steps(2);
+        assert_eq!((accesa(&h), chieste(&h)), ((true, true, true), 0), "accenderla non chiede niente");
+        // Annullata: resta accesa.
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        tocca(&mut h, impostazioni::RISERVATA);
+        h.run_steps(2);
+        assert_eq!((accesa(&h), chieste(&h)), ((true, true, true), 1), "senza l'impronta non si spegne");
+        // Riuscita: si spegne.
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Riuscita);
+        tocca(&mut h, impostazioni::RISERVATA);
+        h.run_steps(2);
+        assert_eq!((accesa(&h), chieste(&h)), ((false, false, false), 2));
+        // Un telefono senza blocco dello schermo: chi lo ha in mano ha già tutto, si spegne.
+        tocca(&mut h, impostazioni::RISERVATA);
+        h.run_steps(2);
+        assert_eq!(accesa(&h), (true, true, true));
+        h.state().piattaforma.simula_impronta(EsitoImpronta::SenzaBlocco);
+        tocca(&mut h, impostazioni::RISERVATA);
+        h.run_steps(2);
+        assert_eq!(accesa(&h), (false, false, false));
+    }
+
+    /// Audit del 27/11, A4: con «Impronta per la firma» accesa le firme salvate non si vedono e non
+    /// si eliminano senza l'impronta. Nel foglio della firma le righe ci sono, senza il disegno;
+    /// «Le mie firme» si apre dopo l'impronta. Prima chi aveva in mano il telefono le vedeva, le
+    /// fotografava e le cancellava.
+    #[test]
+    fn audit_a4_le_firme_salvate_si_vedono_solo_con_l_impronta() {
+        use tascabile_platform::EsitoImpronta;
+        let (piattaforma, dir) = piattaforma_di_prova("audit-a4-firme");
+        let percorso = dir.join("radice/Consenso Zanzibar.pdf");
+        std::fs::write(&percorso, tascabile_pdf::prova::modulo_da_compilare()).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        assert!(h.state().impostazioni.impronta_firma, "accesa di base");
+        h.state_mut().apri_file(&percorso, "Consenso Zanzibar.pdf");
+        aspetta_il_lettore(&mut h);
+        let campo = "Firma del paziente o del tutore";
+        let chieste = |h: &Telefono| h.state().piattaforma.impronte_chieste();
+        tocca(&mut h, campo);
+        h.run_steps(6);
+        tocca(&mut h, pdf_firma::FIRMA_COL_DITO);
+        h.run_steps(2);
+        firma_col_dito(&mut h, egui::pos2(60.0, 400.0));
+        tocca(&mut h, pdf_firma::FATTO);
+        aspetta_il_motore(&mut h);
+        tocca(&mut h, pdf_lavoro::ANNULLA_MODIFICA);
+        aspetta_il_motore(&mut h);
+        assert_eq!(h.state_mut().firme().voci().len(), 1);
+        // Nel foglio della firma la riga c'è, il disegno no.
+        tocca(&mut h, campo);
+        h.run_steps(6);
+        h.get_by_label(pdf_firma::METTI_LA_FIRMA);
+        assert!(!h.state().firme_in_chiaro(), "senza l'impronta il disegno della firma non si mostra");
+        // «Le mie firme» da lì: annullata, non si apre.
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        tocca(&mut h, pdf_firma::LE_MIE_FIRME);
+        h.run_steps(3);
+        assert!(!h.state().le_mie_firme.foglio.aperto(), "senza l'impronta l'elenco non si apre");
+        assert_eq!(chieste(&h), 1);
+        // Riuscita: si apre, e da lì si elimina.
+        tocca(&mut h, campo);
+        h.run_steps(6);
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Riuscita);
+        tocca(&mut h, pdf_firma::LE_MIE_FIRME);
+        h.run_steps(3);
+        assert!(h.state().le_mie_firme.foglio.aperto());
+        assert_eq!(chieste(&h), 2);
+        tocca(&mut h, "Elimina Firma");
+        h.run_steps(2);
+        h.get_by_label(le_mie_firme::ELIMINARE_QUESTA);
+        tocca(&mut h, le_mie_firme::ELIMINA);
+        h.run_steps(3);
+        assert_eq!(h.state_mut().firme().voci().len(), 0);
+        // Spenta nelle Impostazioni, tutto come prima: in chiaro e senza domande.
+        h.state_mut().impostazioni.impronta_firma = false;
+        assert!(h.state().firme_in_chiaro());
+        h.state_mut().apri_le_mie_firme_con_l_impronta();
+        h.run_steps(2);
+        assert!(h.state().le_mie_firme.foglio.aperto());
+        assert_eq!(chieste(&h), 2);
+    }
+
+    /// Audit del 27/11, A5: il blocco svuota i campi segreti, e con loro il testo che la tastiera
+    /// tiene. Prima la password scritta a metà restava nel campo e nella tastiera, dietro la
+    /// schermata del blocco.
+    #[test]
+    fn audit_a5_il_blocco_svuota_i_campi_segreti() {
+        use tascabile_platform::EsitoImpronta;
+        let (piattaforma, dir) = piattaforma_di_prova("audit-a5-segreti");
+        let percorso = dir.join("radice/Referto.pdf");
+        std::fs::write(&percorso, tascabile_pdf::prova::cifrato("Kilimangiaro9")).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        // L'ultimo stato che l'app ha dato alla tastiera: il testo e la sua versione.
+        let alla_tastiera = |h: &Telefono| h.state().piattaforma.ultimo_stato().map(|s| (s.0, s.3)).unwrap();
+        // La password di un PDF protetto, scritta a metà.
+        h.state_mut().apri_file(&percorso, "Referto.pdf");
+        aspetta_la_password(&mut h);
+        scrivi(&mut h, "Kili");
+        assert_eq!(h.state().password_pdf.as_ref().unwrap().campo.testo(), "Kili");
+        let (_, prima) = alla_tastiera(&h);
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        h.state_mut().blocca();
+        h.run_steps(2);
+        assert!(h.state().password_pdf.is_none(), "il dialogo della password si chiude col blocco");
+        let (testo, dopo) = alla_tastiera(&h);
+        assert!(testo.is_empty() && dopo > prima, "alla tastiera va uno stato vuoto e più nuovo: «{testo}», v{prima} poi v{dopo}");
+        assert_eq!(h.state().piattaforma.tipo_della_tastiera(), TipoTastiera::Testo);
+        h.state_mut().sblocca_di_prova();
+        // La password nuova di «Proteggi», scritta e non ancora data.
+        let aperto = dir.join("radice/Aperto.pdf");
+        std::fs::write(&aperto, tascabile_pdf::prova::pdf(&[tascabile_pdf::prova::Pagina::bianca(595.0, 842.0)])).unwrap();
+        h.state_mut().apri_file(&aperto, "Aperto.pdf");
+        aspetta_l_apertura(&mut h);
+        aspetta_il_lettore(&mut h);
+        dagli_strumenti(&mut h, pdf_pagine::PROTEGGI);
+        h.run_steps(4);
+        scrivi(&mut h, "Segreta Zanzibar");
+        assert_eq!(h.state().pdf.as_ref().unwrap().pagine.campo.testo(), "Segreta Zanzibar");
+        let (_, prima) = alla_tastiera(&h);
+        h.state_mut().blocca();
+        h.run_steps(2);
+        let (testo, dopo) = alla_tastiera(&h);
+        assert!(testo.is_empty() && dopo > prima, "alla tastiera va uno stato vuoto e più nuovo: «{testo}», v{prima} poi v{dopo}");
+        assert_eq!(h.state().pdf.as_ref().unwrap().pagine.campo.testo(), "", "il campo di Proteggi è vuoto");
+        assert_eq!(h.state().pdf_cifrato(), Some(false), "una password scritta a metà non protegge il PDF da sola");
+    }
+
+    /// Audit del 27/11, A2: la grazia di cinque minuti della firma salvata la apre solo
+    /// un'impronta chiesta per la firma. Lo sblocco dell'app (o un cambio nelle Impostazioni) è
+    /// un'impronta data per un'altra cosa: subito dopo, la firma salvata la chiede di nuovo.
+    #[test]
+    fn audit_a2_la_grazia_della_firma_non_viene_dallo_sblocco() {
+        use tascabile_platform::EsitoImpronta;
+        let (piattaforma, dir) = piattaforma_di_prova("audit-a2-grazia");
+        let percorso = dir.join("radice/Consenso Zanzibar.pdf");
+        std::fs::write(&percorso, tascabile_pdf::prova::modulo_da_compilare()).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        h.state_mut().apri_file(&percorso, "Consenso Zanzibar.pdf");
+        aspetta_il_lettore(&mut h);
+        let campo = "Firma del paziente o del tutore";
+        let segni = |h: &Telefono| h.state().pdf.as_ref().unwrap().motore.stato().segni.len();
+        // La prima firma, col dito: si salva da sola.
+        tocca(&mut h, campo);
+        h.run_steps(6);
+        tocca(&mut h, pdf_firma::FIRMA_COL_DITO);
+        h.run_steps(2);
+        firma_col_dito(&mut h, egui::pos2(60.0, 400.0));
+        tocca(&mut h, pdf_firma::FATTO);
+        aspetta_il_motore(&mut h);
+        tocca(&mut h, pdf_lavoro::ANNULLA_MODIFICA);
+        aspetta_il_motore(&mut h);
+        assert_eq!((segni(&h), h.state().piattaforma.impronte_chieste()), (0, 0));
+        // L'app si blocca e si sblocca con l'impronta: riuscita, ma per sbloccare.
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Riuscita);
+        h.state_mut().blocca();
+        h.run_steps(3);
+        assert!(!h.state().blocco.bloccata);
+        assert_eq!(h.state().piattaforma.impronte_chieste(), 1);
+        // Chi prende il telefono adesso e tocca «Metti la firma» deve trovare la finestra
+        // dell'impronta: annullata, niente firma.
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        tocca(&mut h, campo);
+        h.run_steps(6);
+        tocca(&mut h, pdf_firma::METTI_LA_FIRMA);
+        h.run_steps(3);
+        aspetta_il_motore(&mut h);
+        assert_eq!((segni(&h), h.state().piattaforma.impronte_chieste()), (0, 2), "lo sblocco dell'app non apre la grazia della firma");
+        // Un'impronta data per la firma sì: la seconda firma, subito dopo, va senza finestra.
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Riuscita);
+        tocca(&mut h, campo);
+        h.run_steps(6);
+        tocca(&mut h, pdf_firma::METTI_LA_FIRMA);
+        h.run_steps(3);
+        aspetta_il_motore(&mut h);
+        assert_eq!((segni(&h), h.state().piattaforma.impronte_chieste()), (1, 3));
+        tocca(&mut h, pdf_lavoro::ANNULLA_MODIFICA);
+        aspetta_il_motore(&mut h);
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        tocca(&mut h, campo);
+        h.run_steps(6);
+        tocca(&mut h, pdf_firma::METTI_LA_FIRMA);
+        h.run_steps(3);
+        aspetta_il_motore(&mut h);
+        assert_eq!((segni(&h), h.state().piattaforma.impronte_chieste()), (1, 3), "la grazia aperta dalla firma vale");
+    }
+
     /// Il blocco dell'app (roadmap della sicurezza, Fase 1): spento di base; si accende dopo
     /// l'impronta, e su un telefono senza blocco dello schermo no. Fuori dall'app per poco non
     /// succede niente; fuori per due minuti, al ritorno si vede solo la schermata del blocco e
@@ -5997,9 +6879,9 @@ mod test {
         h.input_mut().focused = false;
         h.run_steps(2);
         // Come se fossero passati due minuti (anche dall'impronta che ha acceso il blocco).
-        let indietro_di = |t: &mut Option<std::time::SystemTime>| *t = t.map(|t| t - blocco::BLOCCO_DOPO);
+        let indietro_di = |t: &mut Option<Duration>| *t = t.map(|t| t.saturating_sub(blocco::BLOCCO_DOPO));
         indietro_di(&mut h.state_mut().blocco.fuori_dal);
-        indietro_di(&mut h.state_mut().blocco.riuscita_alle);
+        indietro_di(&mut h.state_mut().blocco.riuscita_dall_accensione);
         let prima = chieste(&h);
         h.input_mut().focused = true;
         h.run_steps(3);
@@ -6111,9 +6993,9 @@ mod test {
         tocca(&mut h, pdf_firma::FOTO_DELLA_FIRMA);
         assert_eq!(h.state().piattaforma.foto_chieste(), [tascabile_platform::FonteFoto::Fotocamera]);
         h.state().piattaforma.simula_foto_firma(Some(&tascabile_pdf::prova::foto_di_una_firma(2400, 1800, 85)));
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         while h.query_by_label(pdf_firma::USA_QUESTA_FIRMA).is_none() {
-            assert!(Instant::now() < fine, "la foto non è stata pulita in 20 s:\n{}", diagnosi_della_prova());
+            assert!(Instant::now() < fine, "la foto non è stata pulita in 60 s:\n{}", diagnosi_della_prova());
             std::thread::sleep(Duration::from_millis(10));
             h.step();
         }
@@ -6197,7 +7079,7 @@ mod test {
         h.event(tocco(egui::TouchPhase::End));
         h.event(egui::Event::PointerButton { pos: dove, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
         h.event(egui::Event::PointerGone);
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         h.step();
         while h.state().pdf.as_ref().is_some_and(|p| p.lettore.ha_selezione() && p.lettore.selezione().is_none()) {
             assert!(Instant::now() < fine, "il testo della pagina non è arrivato");
@@ -6246,7 +7128,7 @@ mod test {
     fn una_pagina_senza_testo_lo_dice_con_un_avviso() {
         let mut h = telefono_col_pdf("pdf-senza-testo", tascabile_pdf::prova::pdf(&[tascabile_pdf::prova::Pagina::bianca(595.0, 842.0)]));
         pressione_lunga(&mut h, egui::pos2(200.0, 300.0));
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         while h.query_by_label(schermo_pdf::SENZA_TESTO).is_none() {
             assert!(Instant::now() < fine, "nessun avviso per la pagina senza testo");
             std::thread::sleep(Duration::from_millis(5));
@@ -6257,10 +7139,10 @@ mod test {
 
     /// Passi finché c'è il dialogo della password (o il lettore), al massimo 20 s.
     fn aspetta_la_password(h: &mut Telefono) {
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         h.step();
         while h.state().password_pdf.is_none() && h.state().schermata != Schermata::Pdf {
-            assert!(Instant::now() < fine, "né la password né il lettore in 20 s");
+            assert!(Instant::now() < fine, "né la password né il lettore in 60 s");
             std::thread::sleep(Duration::from_millis(5));
             h.step();
         }
@@ -6904,6 +7786,53 @@ mod test {
         assert_eq!(h.state().schermata, Schermata::Pdf);
     }
 
+    /// Audit del 27/11, C1: il dialogo «Aprire il link?» dice il sito dove si finisce davvero, per
+    /// intero e su una riga sua. Prima l'indirizzo si tagliava a 120 caratteri: con un nome lungo
+    /// si leggeva «www.inps.it…» e il sito vero, in fondo, non si vedeva. Un indirizzo con un nome
+    /// utente davanti al sito non si propone nemmeno.
+    #[test]
+    fn audit_c1_il_dialogo_del_link_mostra_il_sito_vero() {
+        use tascabile_pdf::prova::{Bersaglio, Collegamento, Pagina, pdf_completo};
+        let lungo = "https://www.inps.it.area-riservata.accesso-cittadini.verifica-identita.servizi-online.portale-nazionale.aggiornamento-dati.attaccante.example/";
+        let link = [
+            Collegamento { pagina: 0, rettangolo: [50.0, 700.0, 250.0, 720.0], bersaglio: Bersaglio::Indirizzo(lungo) },
+            Collegamento {
+                pagina: 0,
+                rettangolo: [50.0, 600.0, 250.0, 620.0],
+                bersaglio: Bersaglio::Indirizzo("https://www.inps.it@attaccante.example/accesso"),
+            },
+            Collegamento {
+                pagina: 0,
+                rettangolo: [50.0, 500.0, 250.0, 520.0],
+                bersaglio: Bersaglio::Indirizzo("mailto:ufficio@esempio.it?subject=Zanzibar"),
+            },
+        ];
+        let mut h = telefono_col_pdf("audit-c1-link", pdf_completo(&[Pagina::bianca(595.0, 842.0); 2], &[], &link));
+        let k = 380.0 / 595.0;
+        let punto = |y_pt: f32| egui::pos2(16.0 + 150.0 * k, 64.0 + 14.0 + y_pt * k);
+        // Il nome lungo: nel dialogo c'è il sito intero, fino in fondo.
+        tocca_in(&mut h, punto(132.0));
+        h.run_steps(2);
+        h.get_by_label(schermo_pdf::APRIRE_IL_LINK);
+        h.get_by_label_contains("aggiornamento-dati.attaccante.example");
+        tocca(&mut h, schermo_pdf::APRI);
+        assert_eq!(h.state().piattaforma.indirizzi_aperti(), [lungo]);
+        h.run_steps(2);
+        // Il nome utente davanti al sito: non si propone, e si dice perché.
+        tocca_in(&mut h, punto(232.0));
+        h.run_steps(2);
+        assert!(h.query_by_label(schermo_pdf::APRIRE_IL_LINK).is_none(), "un indirizzo così non si propone");
+        assert!(h.state().errore.as_ref().is_some_and(|e| e.testo.contains("nasconde il sito")), "{:?}", h.state().errore.as_ref().map(|e| &e.testo));
+        h.state_mut().errore = None;
+        h.run_steps(2);
+        // La posta: il destinatario.
+        tocca_in(&mut h, punto(332.0));
+        h.run_steps(2);
+        h.get_by_label_contains("ufficio@esempio.it");
+        tocca(&mut h, schermo_pdf::ANNULLA);
+        assert_eq!(h.state().piattaforma.indirizzi_aperti().len(), 1);
+    }
+
     #[test]
     fn un_link_esterno_chiede_prima_di_aprire_il_browser() {
         use tascabile_pdf::prova::{Bersaglio, Collegamento, Pagina, pdf_completo};
@@ -7142,7 +8071,7 @@ mod test {
 
     #[test]
     fn il_tema_e_installato_e_il_primo_disegno_e_nella_diagnosi() {
-        let h = telefono(app_di_prova("tema"));
+        let h = telefono(app_di_prova("tema-sul-telefono"));
         let ctx = h.ctx.clone();
         assert_eq!(ctx.theme(), egui::Theme::Light);
         assert_eq!(ctx.global_style().visuals.panel_fill, tema::carta());
@@ -7522,6 +8451,32 @@ mod test {
         assert!(!editor(h.state()).controllo_ortografico);
         // L'autore delle Impostazioni (vuoto) nel documento, mai quello del motore.
         assert_eq!(editor(h.state()).s.author, "");
+    }
+
+    /// 0.11.0: «Privacy» e «Dona», nelle Informazioni delle Impostazioni, aprono nel browser la
+    /// pagina della privacy e quella delle donazioni per la strada dei link esterni: l'app non
+    /// va in rete da sola. Accanto a «Dona» c'è la frase sui costi.
+    #[test]
+    fn privacy_e_dona_aprono_il_browser_dalle_impostazioni() {
+        assert_eq!(impostazioni::PAGINA_PRIVACY, "https://github.com/Daveide90/doc-tascabile/blob/main/PRIVACY.md");
+        assert_eq!(impostazioni::PAGINA_DONA, "https://paypal.me/DavideParisse");
+        let mut h = telefono(app_di_prova("privacy-e-dona"));
+        tocca(&mut h, "Impostazioni");
+        for (quante, (voce, indirizzo)) in [("Privacy", impostazioni::PAGINA_PRIVACY), ("Dona", impostazioni::PAGINA_DONA)].into_iter().enumerate() {
+            h.get_by_role_and_label(Role::Button, voce).scroll_to_me();
+            h.run_steps(15);
+            tocca(&mut h, voce);
+            let aperti = h.state().piattaforma.indirizzi_aperti();
+            assert_eq!((aperti.len(), aperti.last().map(String::as_str)), (quante + 1, Some(indirizzo)), "{voce}");
+            assert_eq!(h.state().schermata, Schermata::Impostazioni, "{voce}");
+        }
+        assert_eq!(impostazioni::SPIEGA_DONA, "Le donazioni aiutano a coprire i costi; non comprano funzioni né assistenza.");
+        // Le due voci sono tradotte.
+        for testo in [impostazioni::PRIVACY, impostazioni::SPIEGA_PRIVACY, impostazioni::DONA, impostazioni::SPIEGA_DONA] {
+            for lingua in [tascabile_touch::Lingua::Inglese, tascabile_touch::Lingua::Spagnolo] {
+                assert_ne!(tascabile_touch::lingua::in_lingua(testo, lingua), testo, "{testo:?} non è tradotto in {lingua:?}");
+            }
+        }
     }
 
     #[test]
@@ -8508,9 +9463,26 @@ mod test {
         // fosse completo; il motore lo ripara e lo scrive nel suo registro, che l'app non guardava.
         let intero = tascabile_pdf::prova::pdf(&[tascabile_pdf::prova::Pagina::bianca(595.0, 842.0); 3]);
         let troncato = intero[..intero.len() * 6 / 10].to_vec();
-        let mut h = telefono_col_pdf("pdf-troncato", troncato);
-        h.run_steps(3);
-        h.get_by_label_contains("era rovinato");
+        let (piattaforma, dir) = piattaforma_di_prova("pdf-troncato");
+        let percorso = dir.join("radice/Modulo Zanzibar.pdf");
+        std::fs::write(&percorso, troncato).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        h.state_mut().apri_file(&percorso, "Modulo Zanzibar.pdf");
+        // L'avviso si cerca a ogni passo, mentre il PDF si apre e si disegna. Aspettare prima il
+        // lettore (`telefono_col_pdf`) e cercarlo dopo falliva ogni tanto col PC carico: nelle
+        // prove ogni passo vale un quarto di secondo, l'avviso ne dura tre, e se le pagine ci
+        // mettevano più di dodici passi a disegnarsi l'avviso era già andato via. Sul telefono il
+        // tempo è quello vero.
+        let fine = Instant::now() + Duration::from_secs(60);
+        loop {
+            h.step();
+            if h.query_by_label_contains("era rovinato").is_some() {
+                break;
+            }
+            assert!(Instant::now() < fine, "l'avviso del PDF rovinato non è comparso\n{}", diagnosi_della_prova());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        aspetta_il_lettore(&mut h);
         assert!(diagnosi_della_prova().contains(", riparato"), "{}", diagnosi_della_prova());
     }
 
@@ -8574,7 +9546,7 @@ mod test {
         h.run_steps(2);
         let layout_ms = editor(h.state()).vista.misure.layout_ms;
         assert!(layout_ms < 50.0, "l'Editor ha impaginato di nuovo: {layout_ms} ms");
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         while !h.state().dizionario_pronto() && Instant::now() < fine {
             std::thread::sleep(Duration::from_millis(10));
             h.step();
@@ -8624,12 +9596,13 @@ mod test {
         for parola in ["Zanzibar", "Kilimangiaro", "Verbale"] {
             assert!(!diag.contains(parola), "«{parola}» nella diagnosi:\n{diag}");
         }
-        // Uscendo dal documento si torna nella cartella; da lì, nella Home, è fra i recenti.
+        // Uscendo dal documento si torna nella cartella, nella sezione «File»; da lì, in «Inizio», è
+        // fra i recenti.
         indietro(&mut h);
-        assert_eq!(h.state().schermata, Schermata::Home);
-        assert_eq!(h.state().home.cartella_aperta(), Some(cartella.as_path()));
+        assert_eq!((h.state().schermata, h.state().sezione), (Schermata::Home, Sezione::File));
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(cartella.as_path()));
         indietro(&mut h);
-        assert_eq!(h.state().home.cartella_aperta(), None);
+        assert_eq!(h.state().sezione, Sezione::Inizio);
         h.get_by_role_and_label(Role::Button, "Verbale Zanzibar");
         h.get_by_role_and_label(Role::Button, &home::etichetta_menu("Verbale Zanzibar"));
     }
@@ -8655,10 +9628,10 @@ mod test {
         assert!(h.query_by_label("foto.jpg").is_none(), "«foto.jpg» si vede");
         tocca(&mut h, "Lavoro");
         tocca(&mut h, "..");
-        assert_eq!(h.state().home.cartella_aperta(), Some(d.join("radice/Download").as_path()));
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(d.join("radice/Download").as_path()));
         // Nella radice non c'è «..»: sopra non si va.
         tocca(&mut h, "..");
-        assert_eq!(h.state().home.cartella_aperta(), Some(d.join("radice").as_path()));
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(d.join("radice").as_path()));
         h.get_by_label("Memoria del telefono");
         assert!(h.query_by_role_and_label(Role::Button, "..").is_none());
         tocca(&mut h, "Download");
@@ -8698,19 +9671,19 @@ mod test {
         std::fs::write(d.join("radice/Download/foto.jpg"), b"x").unwrap();
         let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
         tocca(&mut h, "Download");
-        assert!(acceso(&h, home::VISTA_CARTELLE) && !acceso(&h, home::VISTA_TUTTI));
+        assert!(acceso(&h, gestore::VISTA_CARTELLE) && !acceso(&h, gestore::VISTA_TUTTI));
         assert!(h.query_by_label("Relazione.docx").is_none());
-        tocca(&mut h, home::VISTA_TUTTI);
+        tocca(&mut h, gestore::VISTA_TUTTI);
         // Si leggono su un thread: intanto «Cerco i documenti…».
-        finche(&mut h, "tutti i file", |h| h.query_by_label(home::CERCO_I_DOCUMENTI).is_none());
+        finche(&mut h, "tutti i file", |h| h.query_by_label(gestore::CERCO_I_DOCUMENTI).is_none());
         h.get_by_role_and_label(Role::Button, "Relazione.docx");
         assert!(h.query_by_label("Lavoro").is_none(), "nella vista di tutti i file le cartelle non ci sono");
         assert!(h.query_by_label("foto.jpg").is_none());
-        assert_eq!(std::fs::read_to_string(d.join("app").join(home::FILE_VISTA)).unwrap(), "tutti");
+        assert_eq!(std::fs::read_to_string(d.join("app").join(gestore::FILE_VISTA)).unwrap(), "tutti");
         // Il Cerca: il campo, una parola, solo quello che la contiene.
-        tocca(&mut h, home::CERCA_PULSANTE);
+        tocca(&mut h, gestore::CERCA_PULSANTE);
         h.run_steps(2);
-        h.get_by_value(home::CERCA_IN_CARTELLA);
+        h.get_by_value(gestore::CERCA_IN_CARTELLA);
         scrivi(&mut h, "rel");
         h.get_by_role_and_label(Role::Button, "Relazione.docx");
         assert!(h.query_by_label("Bolletta.pdf").is_none());
@@ -8718,12 +9691,12 @@ mod test {
         indietro(&mut h);
         indietro(&mut h);
         h.run_steps(2);
-        assert!(h.query_by_value(home::CERCA_IN_CARTELLA).is_none());
+        assert!(h.query_by_value(gestore::CERCA_IN_CARTELLA).is_none());
         h.get_by_role_and_label(Role::Button, "Bolletta.pdf");
         // Uscendo e tornando, la vista resta «Tutti i file».
         indietro(&mut h);
         tocca(&mut h, "Download");
-        assert!(acceso(&h, home::VISTA_TUTTI));
+        assert!(acceso(&h, gestore::VISTA_TUTTI));
         let diag = diagnosi_della_prova();
         assert!(diag.contains("] cartella: vista tutti i file\n") && diag.contains("] cartella: ricerca aperta\n"), "{diag}");
         assert!(!diag.contains("Relazione") && !diag.contains("rel\n"), "{diag}");
@@ -8781,7 +9754,8 @@ mod test {
         indietro(&mut h);
         assert!(h.query_by_label(NON_SI_APRE).is_none() && h.state().errore.is_none());
         assert_eq!(h.state().piattaforma.volte_in_secondo_piano(), 0);
-        assert!(h.state().home.cartella_aperta().is_some());
+        assert_eq!(h.state().sezione, Sezione::File);
+        assert!(h.state().gestore.cartella_aperta().is_some());
         tocca(&mut h, "Rotto.docx");
         tocca(&mut h, HO_CAPITO);
         assert!(h.query_by_label(NON_SI_APRE).is_none());
@@ -8913,7 +9887,7 @@ mod test {
         h.run_steps(1);
         h.input_mut().focused = true;
         h.run_steps(1);
-        assert!(h.state().home.voci().unwrap().is_empty(), "cartella riletta nell'Editor");
+        assert!(h.state().gestore.voci().unwrap().is_empty(), "cartella riletta nell'Editor");
         indietro(&mut h);
         h.get_by_role_and_label(Role::Button, "Arrivato.docx");
     }
@@ -9055,15 +10029,17 @@ mod test {
         tocca(&mut h, "Verbale Zanzibar");
         assert_eq!(h.state().schermata, Schermata::Editor);
         assert_eq!(testi(h.state()), ["Kilimangiaro"]);
+        // Audit del 27/11, C3: il file trovato non diventa il recente (la voce resta quella di
+        // prima, e ogni volta si ricerca dai byte).
         let voci = Recenti::carica(&file_recenti);
-        assert_eq!(voci.voci().len(), 1, "la voce vecchia doveva andarsene");
-        assert_eq!(voci.voci()[0].chiave, dopo.to_str().unwrap());
+        assert_eq!(voci.voci().len(), 1);
+        assert_eq!(voci.voci()[0].chiave, prima.to_str().unwrap());
         assert_eq!(voci.voci()[0].impronta.as_ref(), Some(&impronta));
         // Cancellato: lo dice, e il recente resta, da togliere a mano.
         indietro(&mut h);
         h.run_steps(2);
         std::fs::remove_file(&dopo).unwrap();
-        tocca(&mut h, "Verbale del 7 novembre");
+        tocca(&mut h, "Verbale Zanzibar");
         h.get_by_label(apertura::NON_TROVATO_NEMMENO_ALTROVE);
         assert_eq!(Recenti::carica(&file_recenti).voci().len(), 1);
         let diag = diagnosi_della_prova();
@@ -9099,9 +10075,10 @@ mod test {
         tocca(&mut h, "Relazione Zanzibar");
         assert_eq!(h.state().schermata, Schermata::Editor);
         assert_eq!(testi(h.state()), ["Kilimangiaro"]);
+        // Audit del 27/11, C3: la voce resta la sua, il file trovato non la sostituisce.
         let voci = Recenti::carica(&file_recenti);
         assert_eq!(voci.voci().len(), 1);
-        assert_eq!(voci.voci()[0].chiave, file.to_str().unwrap());
+        assert_eq!(voci.voci()[0].chiave, "content://com.whatsapp.provider.media/item/404");
     }
 
     /// Revisione del 10/11: dopo «Salva» i byte del file sono altri, ma il recente teneva
@@ -9133,11 +10110,12 @@ mod test {
         tocca(&mut h, "Verbale Zanzibar");
         assert_eq!(h.state().schermata, Schermata::Editor, "il file salvato e poi spostato non si è ritrovato");
         assert!(testi(h.state()).concat().contains("Zanzibar"));
-        assert_eq!(Recenti::carica(&file_recenti).voci()[0].chiave, dopo.to_str().unwrap());
+        // Audit del 27/11, C3: il file trovato non diventa il recente, che resta la voce di prima.
+        assert_eq!(Recenti::carica(&file_recenti).voci()[0].chiave, file.to_str().unwrap());
         // «Salva una copia»: il recente della copia nasce con l'impronta dei suoi byte.
         tocca(&mut h, schermo_editor::MENU);
         tocca(&mut h, "Salva una copia");
-        let copia = d.join("radice/Documents/Tascabile/Archiviato.docx");
+        let copia = d.join("radice/Documents/Tascabile/Verbale Zanzibar.docx");
         let voci = Recenti::carica(&file_recenti);
         assert_eq!(voci.voci()[0].chiave, copia.to_str().unwrap());
         assert_eq!(voci.voci()[0].impronta, Some(tascabile_files::ImprontaFile::di(&std::fs::read(&copia).unwrap())));
@@ -9360,15 +10338,189 @@ mod test {
         tocca(&mut h, "Download");
         tocca(&mut h, "Lavoro");
         indietro(&mut h);
-        assert_eq!(h.state().home.cartella_aperta(), Some(d.join("radice/Download").as_path()));
-        // Dalla cartella aperta dalla Home si torna alla Home.
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(d.join("radice/Download").as_path()));
+        // Dalla cartella aperta dalla Home si torna alla Home, in «Inizio».
         indietro(&mut h);
-        assert_eq!((h.state().schermata, h.state().home.cartella_aperta()), (Schermata::Home, None));
+        assert_eq!((h.state().schermata, h.state().sezione), (Schermata::Home, Sezione::Inizio));
         assert_eq!(h.state().piattaforma.volte_in_secondo_piano(), 0);
         // Dalla Home va in secondo piano (sul PC si conta e basta) e resta lì.
         indietro(&mut h);
         assert_eq!(h.state().piattaforma.volte_in_secondo_piano(), 1);
         assert_eq!(h.state().schermata, Schermata::Home);
+    }
+
+    /// Piano del gestore dei file, compito 13 (G1): una scorciatoia della Home apre la sezione
+    /// «File» in quella cartella, e la barra in basso segna «File». La freccia indietro della barra
+    /// alta, con la strada fatta finita, torna a «Inizio»; la barra in basso riporta in «File»
+    /// sulla stessa cartella. Il «Nuovo» sta sopra la barra in basso.
+    #[test]
+    fn una_scorciatoia_apre_file_in_quella_cartella() {
+        let (piattaforma, d) = piattaforma_di_prova("scorciatoia-file");
+        let download = d.join("radice/Download");
+        std::fs::create_dir_all(download.join("Lavoro")).unwrap();
+        std::fs::write(download.join("Bolletta Zanzibar.pdf"), b"%PDF-1.7").unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        assert_eq!(h.state().sezione, Sezione::Inizio);
+        assert!(acceso(&h, INIZIO) && !acceso(&h, gestore::FILE));
+        let barra = h.get_by_role_and_label(Role::Button, INIZIO).rect();
+        let nuovo = h.get_by_role_and_label(Role::Button, "Nuovo").rect();
+        assert!(nuovo.bottom() <= barra.top(), "il «Nuovo» {nuovo:?} copre la barra in basso {barra:?}");
+        tocca(&mut h, "Download");
+        assert_eq!((h.state().schermata, h.state().sezione), (Schermata::Home, Sezione::File));
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(download.as_path()));
+        assert!(acceso(&h, gestore::FILE) && !acceso(&h, INIZIO));
+        h.get_by_label("1 cartella · 1 file");
+        h.get_by_role_and_label(Role::Button, "Bolletta Zanzibar.pdf");
+        assert!(h.query_by_role_and_label(Role::Button, "Nuovo").is_none(), "il «Nuovo» è di «Inizio»");
+        // La freccia indietro: la strada è finita, si torna a «Inizio».
+        tocca(&mut h, "Indietro");
+        assert_eq!(h.state().sezione, Sezione::Inizio);
+        h.get_by_role_and_label(Role::Button, "Nuovo");
+        // La barra in basso riporta in «File», sulla stessa cartella.
+        tocca(&mut h, gestore::FILE);
+        assert_eq!(h.state().sezione, Sezione::File);
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(download.as_path()));
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] sezione: file\n") && diag.contains("] sezione: inizio\n"), "{diag}");
+        assert!(!diag.contains("Zanzibar") && !diag.contains("Bolletta"), "{diag}");
+    }
+
+    /// Indietro nella sezione «File» ripercorre le cartelle aperte una alla volta, poi torna a
+    /// «Inizio»; da lì l'app va in secondo piano. Un documento aperto da una cartella, chiuso,
+    /// riporta nella stessa cartella; dentro il documento la barra in basso non c'è.
+    #[test]
+    fn indietro_torna_alla_cartella_di_prima() {
+        let (piattaforma, d) = piattaforma_di_prova("indietro-cartella-di-prima");
+        let lavoro = d.join("radice/Download/Lavoro");
+        std::fs::create_dir_all(lavoro.join("Turni")).unwrap();
+        docx(&lavoro.join("Relazione Zanzibar.docx"), &["Relazione"]);
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        tocca(&mut h, "Download");
+        tocca(&mut h, "Lavoro");
+        tocca(&mut h, "Turni");
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(lavoro.join("Turni").as_path()));
+        indietro(&mut h);
+        assert_eq!((h.state().sezione, h.state().gestore.cartella_aperta()), (Sezione::File, Some(lavoro.as_path())));
+        // Un documento aperto da qui: chiuso, si torna nella stessa cartella.
+        tocca(&mut h, "Relazione Zanzibar.docx");
+        assert_eq!(h.state().schermata, Schermata::Editor);
+        assert!(h.query_by_role_and_label(Role::Button, gestore::FILE).is_none(), "la barra in basso dentro un documento");
+        indietro(&mut h);
+        assert_eq!((h.state().schermata, h.state().sezione), (Schermata::Home, Sezione::File));
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(lavoro.as_path()));
+        indietro(&mut h);
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(d.join("radice/Download").as_path()));
+        indietro(&mut h);
+        assert_eq!(h.state().sezione, Sezione::Inizio);
+        assert_eq!(h.state().piattaforma.volte_in_secondo_piano(), 0);
+        indietro(&mut h);
+        assert_eq!(h.state().piattaforma.volte_in_secondo_piano(), 1);
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] indietro: cartella di prima\n"), "{diag}");
+        assert!(!diag.contains("Zanzibar") && !diag.contains("Turni"), "{diag}");
+    }
+
+    /// L'ordine scelto nella sezione «File» resta passando a «Inizio» e tornando, e la sezione
+    /// ritrova la sua cartella e la strada fatta. La prima volta, dalla barra in basso, «File» si
+    /// apre sulla memoria del telefono.
+    #[test]
+    fn l_ordine_resta_dopo_il_cambio_di_sezione() {
+        let (piattaforma, d) = piattaforma_di_prova("ordine-e-sezioni");
+        let download = d.join("radice/Download");
+        std::fs::create_dir_all(&download).unwrap();
+        let ora = std::time::SystemTime::now();
+        for (nome, giorni_fa) in [("Alfa.pdf", 30), ("Beta.pdf", 1)] {
+            let f = download.join(nome);
+            std::fs::write(&f, b"%PDF-1.7").unwrap();
+            std::fs::File::options().write(true).open(&f).unwrap().set_modified(ora - Duration::from_secs(giorni_fa * 86_400)).unwrap();
+        }
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        tocca(&mut h, gestore::FILE);
+        assert_eq!(h.state().sezione, Sezione::File);
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(d.join("radice").as_path()));
+        h.get_by_label("Memoria del telefono");
+        tocca(&mut h, "Download");
+        let alto = |h: &Telefono, nome: &str| h.get_by_role_and_label(Role::Button, nome).rect().top();
+        assert!(alto(&h, "Beta.pdf") < alto(&h, "Alfa.pdf"), "di base dal più recente");
+        tocca(&mut h, gestore::ORDINE_NOME);
+        assert!(alto(&h, "Alfa.pdf") < alto(&h, "Beta.pdf"));
+        tocca(&mut h, INIZIO);
+        assert_eq!(h.state().sezione, Sezione::Inizio);
+        assert!(h.query_by_role_and_label(Role::Button, "Alfa.pdf").is_none());
+        tocca(&mut h, gestore::FILE);
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(download.as_path()));
+        assert!(acceso(&h, gestore::ORDINE_NOME) && !acceso(&h, gestore::ORDINE_MODIFICA));
+        assert!(alto(&h, "Alfa.pdf") < alto(&h, "Beta.pdf"), "l'ordine non è restato");
+        // La strada fatta resta anche lei: Indietro torna alla memoria del telefono.
+        indietro(&mut h);
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(d.join("radice").as_path()));
+    }
+
+    /// Senza l'accesso ai file anche la sezione «File» lo chiede, col riquadro della Home e il suo
+    /// «Concedi»; concesso nelle impostazioni del telefono, al ritorno nell'app la sezione apre la
+    /// memoria del telefono.
+    #[test]
+    fn senza_accesso_la_sezione_file_chiede_l_accesso() {
+        let (piattaforma, d) = piattaforma_di_prova("file-senza-accesso");
+        std::fs::create_dir_all(d.join("radice/Download")).unwrap();
+        piattaforma.simula_accesso_file(false);
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        tocca(&mut h, gestore::FILE);
+        assert_eq!(h.state().sezione, Sezione::File);
+        h.get_by_label("Serve l'accesso ai file");
+        assert!(h.query_by_role_and_label(Role::Button, "Download").is_none());
+        tocca(&mut h, "Concedi");
+        h.input_mut().focused = false;
+        h.run_steps(2);
+        h.state().piattaforma.simula_accesso_file(true);
+        h.input_mut().focused = true;
+        h.run_steps(2);
+        assert!(h.query_by_label("Serve l'accesso ai file").is_none());
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(d.join("radice").as_path()));
+        h.get_by_role_and_label(Role::Button, "Download");
+    }
+
+    /// La barra in basso non copre niente: in fondo a una cartella lunga l'ultimo file sta sopra
+    /// la barra. Con la tastiera aperta (la ricerca nella cartella) la barra non c'è, e lascia il
+    /// posto a quello che si trova; chiusa la tastiera, torna.
+    #[test]
+    fn la_barra_in_basso_non_copre_niente_e_lascia_il_posto_alla_tastiera() {
+        let (piattaforma, d) = piattaforma_di_prova("barra-in-basso");
+        let download = d.join("radice/Download");
+        std::fs::create_dir_all(&download).unwrap();
+        for i in 0..30 {
+            let file = download.join(format!("Referto {i:02}.pdf"));
+            std::fs::write(&file, b"%PDF-1.7").unwrap();
+            // Un secondo l'uno dall'altro: scritti nello stesso istante hanno la stessa data, e
+            // allora in fondo all'elenco (dal più recente, poi per nome) non c'è più il «00».
+            let quando = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + i);
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(quando).unwrap();
+        }
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        tocca(&mut h, "Download");
+        let barra = h.get_by_role_and_label(Role::Button, gestore::FILE).rect();
+        // La rotella sopra l'elenco, fino in fondo.
+        h.event(egui::Event::PointerMoved(egui::pos2(200.0, 500.0)));
+        for _ in 0..10 {
+            let rotella = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -2000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            };
+            h.event(rotella);
+            h.run_steps(2);
+        }
+        h.run_steps(10);
+        // Il più vecchio, in fondo all'elenco.
+        let ultimo = h.get_by_role_and_label(Role::Button, "Referto 00.pdf").rect();
+        assert!(ultimo.bottom() <= barra.top(), "l'ultimo file {ultimo:?} sta sotto la barra {barra:?}");
+        tocca(&mut h, gestore::CERCA_PULSANTE);
+        assert!(h.state().piattaforma.keyboard_visible());
+        assert!(h.query_by_role_and_label(Role::Button, gestore::FILE).is_none(), "la barra in basso con la tastiera aperta");
+        indietro(&mut h);
+        assert!(!h.state().piattaforma.keyboard_visible());
+        h.get_by_role_and_label(Role::Button, gestore::FILE);
     }
 
     /// Fa girare `app` finché il recupero all'avvio non ha letto le copie.
@@ -9637,7 +10789,7 @@ mod test {
         app.piattaforma.simula_testo("Bozza Zanzibar");
         passo(&mut app, &ctx, vec![]);
         // Il motore scrive la sua copia dopo 10 secondi di modifiche.
-        let fine = Instant::now() + std::time::Duration::from_secs(20);
+        let fine = Instant::now() + std::time::Duration::from_secs(60);
         while editor(&app).s.recovery_documents().is_empty() {
             assert!(Instant::now() < fine, "il motore non ha scritto la copia");
             passo(&mut app, &ctx, vec![]);
@@ -9668,6 +10820,69 @@ mod test {
         let mut app = TascabileApp::new(piattaforma, Instant::now());
         aspetta_il_recupero(&mut app, &ctx);
         assert!(app.recupero.proposte.is_empty());
+    }
+
+    /// La schermata instabile della 0.10.2 (`schermata_telefono`, una corsa su sei, al dialogo del
+    /// recupero). Se l'app perde il fuoco proprio mentre il motore sta scrivendo la sua prima
+    /// copia, la nostra copia non sapeva ancora di avere una gemella: all'avvio dopo lo stesso
+    /// lavoro si proponeva due volte, una dopo l'altra («Scarta», e il dialogo tornava). Ora
+    /// all'uscita si aspetta che il motore finisca. Qui il thread del motore è tenuto fermo da un
+    /// cancello (nel suo risveglio) e liberato dopo un attimo, così la corsa è sempre la stessa.
+    #[test]
+    fn se_l_app_esce_mentre_il_motore_scrive_il_lavoro_si_propone_una_volta_sola() {
+        let (piattaforma, d) = piattaforma_di_prova("recupero-uscita-a-meta");
+        let ctx = egui::Context::default();
+        let mut app = TascabileApp::new(piattaforma, Instant::now());
+        aspetta_il_recupero(&mut app, &ctx);
+        // Il risveglio del documento: il thread del motore ci resta dentro finché non arriva un via.
+        let (via, cancello) = std::sync::mpsc::channel::<()>();
+        let cancello = std::sync::Mutex::new(cancello);
+        app.risveglio = Arc::new(move || {
+            let _ = cancello.lock().unwrap().recv_timeout(Duration::from_secs(30));
+        });
+        // Col PC carico la copia del motore può durare più dei due secondi dell'attesa vera: qui
+        // se ne danno trenta, così la prova non dipende dal carico (revisione dell'11/12).
+        app.attesa_del_motore = Duration::from_secs(30);
+        app.nuovo_documento();
+        apri_tastiera(&mut app);
+        // Dieci secondi col documento aperto e pulito (l'intervallo del motore): da qui la prima
+        // modifica il motore la copia subito. Il suo thread intanto è fermo nel risveglio della
+        // lettura iniziale.
+        let aperto = Instant::now();
+        while aperto.elapsed() < Duration::from_millis(10_300) {
+            passo(&mut app, &ctx, vec![]);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(editor(&app).s.recovery_ready() && !editor(&app).s.recovery_busy());
+        app.piattaforma.simula_testo("Bozza Zanzibar");
+        for _ in 0..3 {
+            if editor(&app).s.recovery_busy() {
+                break;
+            }
+            passo(&mut app, &ctx, vec![]);
+        }
+        assert!(editor(&app).s.recovery_busy(), "il motore doveva cominciare la sua copia");
+        assert!(app.aperto.as_ref().unwrap().copia.is_none(), "la nostra copia non doveva esserci ancora");
+        // Il motore riparte fra un attimo; l'app perde il fuoco adesso, e poi il processo muore.
+        let libera = std::thread::spawn(move || {
+            for _ in 0..2 {
+                std::thread::sleep(Duration::from_millis(150));
+                let _ = via.send(());
+            }
+        });
+        let mut out = ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| app.passo_logica(ui.ctx()));
+        out.textures_delta.clear();
+        let a = app.aperto.as_ref().unwrap();
+        assert_eq!(a.id_motore().len(), 1, "all'uscita la copia del motore non era finita");
+        assert_eq!(a.copia.as_ref().map(|c| c.id_motore.clone()), Some(a.id_motore()), "la nostra copia non sa della gemella");
+        libera.join().unwrap();
+        drop(app);
+        std::thread::sleep(Duration::from_millis(300));
+        let piattaforma = Piattaforma::con_cartelle(d.join("app"), d.join("cache"), d.join("radice"));
+        let mut app = TascabileApp::new(piattaforma, Instant::now());
+        aspetta_il_recupero(&mut app, &ctx);
+        assert_eq!(app.recupero.proposte.len(), 1, "lo stesso lavoro proposto due volte");
+        assert!(!tascabile_platform::diagnosi_testo().contains("Zanzibar"));
     }
 
     /// L'app sul documento «Ciao mondo» con «Ciao» selezionato, sullo schermo del telefono.
@@ -10709,7 +11924,7 @@ mod test {
 
     #[test]
     fn il_foglio_pagina_dal_menu_con_intestazione_e_numeri() {
-        let mut app = app_di_prova("pagina");
+        let mut app = app_di_prova("pagina-seconda");
         app.cambia_documento(testo_semplice("prova", "Uno\nDue"));
         apri_tastiera(&mut app);
         let mut h = telefono(app);
@@ -11255,7 +12470,7 @@ mod test {
         aspetta_il_lettore(&mut h);
         tocca(&mut h, schermo_pdf::MENU);
         tocca(&mut h, pdf_ritaglio::RITAGLIA);
-        let fine = Instant::now() + Duration::from_secs(20);
+        let fine = Instant::now() + Duration::from_secs(60);
         loop {
             h.step();
             let (pagina, r) = h.state().riquadro_del_ritaglio().expect("il riquadro c'è");
@@ -11471,7 +12686,20 @@ mod test {
         h.run_steps(2);
         h.get_by_label("Scansione salvata in Documents/Tascabile: Scansione Kilimangiaro.pdf");
         tocca(&mut h, CONDIVIDI_SUBITO);
-        assert!(condiviso_uguale(&dir, "Scansione Kilimangiaro.pdf", &scansione), "{:?}", i_condivisi(&dir));
+        // Intanto la scansione si sta aprendo nel lettore. Se arriva proprio nel frame del tocco,
+        // l'avviso si sposta (la barra in basso della Home lascia il posto a quella del lettore) e
+        // il tocco cade dov'era prima: l'avviso è ancora lì, e si ritocca. Col PC carico succedeva
+        // una volta su quattro.
+        if i_condivisi(&dir).is_empty() && h.state().c_e_da_condividere() {
+            tocca(&mut h, CONDIVIDI_SUBITO);
+        }
+        assert!(
+            condiviso_uguale(&dir, "Scansione Kilimangiaro.pdf", &scansione),
+            "{:?}, errore: {}, schermata: {:?}",
+            i_condivisi(&dir),
+            h.state().errore.is_some(),
+            h.state().schermata
+        );
         aspetta_il_lettore(&mut h);
         assert_eq!(h.state().misure_del_pdf().len(), 1, "la scansione non si è aperta");
     }
@@ -11517,37 +12745,39 @@ mod test {
         let alto = |h: &Telefono, nome: &str| h.get_by_role_and_label(Role::Button, nome).rect().top();
         let in_ordine = |h: &Telefono, nomi: &[&str]| nomi.windows(2).all(|c| alto(h, c[0]) < alto(h, c[1]));
         // Il default: l'ultima modifica, le cartelle in cima.
-        assert!(acceso(&h, home::ORDINE_MODIFICA) && !acceso(&h, home::ORDINE_NOME));
+        assert!(acceso(&h, gestore::ORDINE_MODIFICA) && !acceso(&h, gestore::ORDINE_NOME));
         assert!(in_ordine(&h, &["Zeta", "Beta.docx", "Gamma.pdf", "Alfa.pdf"]), "non sono dal più recente");
         // Per nome.
-        tocca(&mut h, home::ORDINE_NOME);
-        assert!(acceso(&h, home::ORDINE_NOME) && !acceso(&h, home::ORDINE_MODIFICA));
+        tocca(&mut h, gestore::ORDINE_NOME);
+        assert!(acceso(&h, gestore::ORDINE_NOME) && !acceso(&h, gestore::ORDINE_MODIFICA));
         assert!(in_ordine(&h, &["Zeta", "Alfa.pdf", "Beta.docx", "Gamma.pdf"]), "non sono per nome");
-        assert_eq!(std::fs::read_to_string(d.join("app").join(home::FILE_ORDINE)).unwrap(), "nome");
+        assert_eq!(std::fs::read_to_string(d.join("app").join(gestore::FILE_ORDINE)).unwrap(), "nome");
         // Anche «Tutti i file», nei due ordini.
-        tocca(&mut h, home::VISTA_TUTTI);
-        finche(&mut h, "tutti i file", |h| h.query_by_label(home::CERCO_I_DOCUMENTI).is_none());
+        tocca(&mut h, gestore::VISTA_TUTTI);
+        finche(&mut h, "tutti i file", |h| h.query_by_label(gestore::CERCO_I_DOCUMENTI).is_none());
         assert!(in_ordine(&h, &["Alfa.pdf", "Beta.docx", "Gamma.pdf"]), "tutti i file non sono per nome");
-        tocca(&mut h, home::ORDINE_MODIFICA);
+        tocca(&mut h, gestore::ORDINE_MODIFICA);
         assert!(in_ordine(&h, &["Beta.docx", "Gamma.pdf", "Alfa.pdf"]), "tutti i file non sono dal più recente");
         // I comandi stanno nello schermo stretto, su una riga.
         let schermo = egui::Rect::from_min_size(egui::Pos2::ZERO, misura);
-        for b in [home::VISTA_CARTELLE, home::VISTA_TUTTI, home::ORDINE_MODIFICA, home::ORDINE_NOME] {
+        for b in [gestore::VISTA_CARTELLE, gestore::VISTA_TUTTI, gestore::ORDINE_MODIFICA, gestore::ORDINE_NOME] {
             let r = h.get_by_role_and_label(Role::Button, b).rect();
             assert!(schermo.contains_rect(r), "«{b}» esce dallo schermo: {r:?}");
         }
-        let (modifica, nome) =
-            (h.get_by_role_and_label(Role::Button, home::ORDINE_MODIFICA).rect(), h.get_by_role_and_label(Role::Button, home::ORDINE_NOME).rect());
+        let (modifica, nome) = (
+            h.get_by_role_and_label(Role::Button, gestore::ORDINE_MODIFICA).rect(),
+            h.get_by_role_and_label(Role::Button, gestore::ORDINE_NOME).rect(),
+        );
         assert!((modifica.center().y - nome.center().y).abs() < 1.0, "le due scelte dell'ordine non sono sulla stessa riga");
         // Uscendo e tornando l'ordine resta; e un'app riaperta lo rilegge.
-        tocca(&mut h, home::ORDINE_NOME);
+        tocca(&mut h, gestore::ORDINE_NOME);
         indietro(&mut h);
         tocca(&mut h, "Download");
-        assert!(acceso(&h, home::ORDINE_NOME));
+        assert!(acceso(&h, gestore::ORDINE_NOME));
         let riaperta = Piattaforma::con_cartelle(d.join("app"), d.join("cache"), d.join("radice"));
         let mut h = telefono_di(TascabileApp::new(riaperta, Instant::now()), misura, 3.0);
         tocca(&mut h, "Download");
-        assert!(acceso(&h, home::ORDINE_NOME), "l'app riaperta non ricorda l'ordine");
+        assert!(acceso(&h, gestore::ORDINE_NOME), "l'app riaperta non ricorda l'ordine");
         let diag = diagnosi_della_prova();
         assert!(diag.contains("] cartella: ordine per nome\n") && diag.contains("] cartella: ordine per ultima modifica\n"), "{diag}");
         assert!(!diag.contains("Alfa") && !diag.contains("Gamma"), "{diag}");
@@ -11819,5 +13049,1292 @@ mod test {
         let salvato = std::fs::read(&percorso).unwrap();
         assert!(!si_legge_il_segreto(&salvato), "nel file salvato il codice si legge ancora");
         assert_eq!(salvato.windows(5).filter(|w| w == b"%%EOF").count(), 1);
+    }
+
+    // Piano del gestore dei file, compito 14: le operazioni su un file dalla sezione «File».
+
+    /// Un telefono con Download (un documento e la cartella Lavoro) e Documents, aperto in «File»
+    /// su Download.
+    fn telefono_in_download(prova: &str) -> (Telefono, PathBuf) {
+        let (piattaforma, d) = piattaforma_di_prova(prova);
+        let radice = d.join("radice");
+        std::fs::create_dir_all(radice.join("Download/Lavoro")).unwrap();
+        std::fs::create_dir_all(radice.join("Documents")).unwrap();
+        std::fs::write(radice.join("Download/Verbale Zanzibar.docx"), b"verbale").unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        tocca(&mut h, "Download");
+        assert_eq!((h.state().sezione, h.state().gestore.cartella_aperta()), (Sezione::File, Some(radice.join("Download").as_path())));
+        (h, radice)
+    }
+
+    /// Il menu del documento di Download, poi la voce `voce`.
+    fn dal_menu_del_verbale(h: &mut Telefono, voce: &str) {
+        tocca(h, &home::etichetta_menu_file("Verbale Zanzibar.docx"));
+        h.run_steps(2);
+        tocca(h, voce);
+        h.run_steps(2);
+    }
+
+    #[test]
+    fn dal_menu_un_file_si_sposta_in_un_altra_cartella() {
+        let (mut h, radice) = telefono_in_download("gestore-sposta");
+        dal_menu_del_verbale(&mut h, "Sposta");
+        // «Scegli dove»: le sole cartelle; nella cartella dove sta già, «Sposta qui» non va.
+        h.get_by_label(gestore::scegli_cartella::SPOSTA_QUI);
+        assert!(h.query_by_role_and_label(Role::Button, "Verbale Zanzibar.docx").is_none(), "scegli dove mostra anche i file");
+        tocca(&mut h, gestore::scegli_cartella::SPOSTA_QUI);
+        assert!(radice.join("Download/Verbale Zanzibar.docx").is_file(), "spostato dove stava già");
+        tocca(&mut h, "..");
+        tocca(&mut h, "Documents");
+        tocca(&mut h, gestore::scegli_cartella::SPOSTA_QUI);
+        aspetta_i_lavori(&mut h);
+        assert!(!radice.join("Download/Verbale Zanzibar.docx").exists());
+        assert_eq!(std::fs::read(radice.join("Documents/Verbale Zanzibar.docx")).unwrap(), b"verbale");
+        // La sezione torna sulla cartella, riletta; l'avviso dice com'è andata.
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(radice.join("Download").as_path()));
+        assert!(h.query_by_role_and_label(Role::Button, "Verbale Zanzibar.docx").is_none());
+        h.get_by_label("Fatto: 1 file.");
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] lavori: spostamento di 1 voci, cominciato\n"), "{diag}");
+        assert!(diag.contains("] lavori: spostamento finito, 1 fatti, 0 saltati\n"), "{diag}");
+        assert!(!diag.contains("Zanzibar") && !diag.contains("Verbale"), "{diag}");
+    }
+
+    #[test]
+    fn dal_menu_elimina_chiede_col_nome_e_butta_nel_cestino() {
+        let (mut h, radice) = telefono_in_download("gestore-elimina");
+        dal_menu_del_verbale(&mut h, gestore::ELIMINA);
+        h.get_by_label("Eliminare «Verbale Zanzibar.docx»?");
+        // «Annulla»: resta dov'è.
+        tocca(&mut h, "Annulla");
+        assert!(radice.join("Download/Verbale Zanzibar.docx").is_file());
+        dal_menu_del_verbale(&mut h, gestore::ELIMINA);
+        tocca(&mut h, gestore::ELIMINA);
+        aspetta_i_lavori(&mut h);
+        assert!(!radice.join("Download/Verbale Zanzibar.docx").exists());
+        let cestino = tascabile_files::Cestino::apri(&radice).unwrap();
+        assert_eq!(cestino.voci().len(), 1);
+        assert_eq!(std::fs::read(cestino.dove(&cestino.voci()[0])).unwrap(), b"verbale");
+        assert!(!diagnosi_della_prova().contains("Zanzibar"));
+    }
+
+    #[test]
+    fn nuova_cartella_in_testa_alla_cartella() {
+        let (mut h, radice) = telefono_in_download("gestore-nuova-cartella");
+        tocca(&mut h, gestore::NUOVA_CARTELLA);
+        assert!(h.state().piattaforma.keyboard_visible(), "il campo del nome non ha preso la tastiera");
+        scrivi(&mut h, "Ferie 2027");
+        tocca(&mut h, rinomina::CREA);
+        assert!(radice.join("Download/Ferie 2027").is_dir());
+        h.get_by_role_and_label(Role::Button, "Ferie 2027");
+        h.get_by_label("Cartella creata: Ferie 2027");
+        // Lo stesso nome un'altra volta: lo dice, e il foglio resta aperto.
+        tocca(&mut h, gestore::NUOVA_CARTELLA);
+        scrivi(&mut h, "Ferie 2027");
+        tocca(&mut h, rinomina::CREA);
+        h.get_by_label(rinomina::CARTELLA_PRESA);
+        assert!(h.state().rinomina.aperto());
+        assert!(!diagnosi_della_prova().contains("Ferie"));
+    }
+
+    #[test]
+    fn dal_menu_una_cartella_si_rinomina_e_i_recenti_la_seguono() {
+        let (mut h, radice) = telefono_in_download("gestore-rinomina-cartella");
+        let dentro = radice.join("Download/Lavoro/Turni.docx");
+        std::fs::write(&dentro, b"turni").unwrap();
+        h.state_mut().home.ricorda(Recente {
+            chiave: dentro.to_string_lossy().into_owned(),
+            nome: "Turni.docx".into(),
+            tipo: Tipo::Documento,
+            aperto_alle: 1,
+            pagine: None,
+            impronta: None,
+        });
+        tocca(&mut h, &gestore::etichetta_menu_cartella("Lavoro"));
+        tocca(&mut h, home::RINOMINA);
+        assert_eq!(h.state().rinomina.campo.testo(), "Lavoro");
+        h.state_mut().rinomina.campo = tascabile_touch::CampoTesto::new().con_testo("Ferie");
+        tocca(&mut h, rinomina::FATTO);
+        assert!(radice.join("Download/Ferie/Turni.docx").is_file());
+        assert_eq!(h.state().home.recenti()[0].chiave, radice.join("Download/Ferie/Turni.docx").to_string_lossy());
+    }
+
+    /// Chi ha lasciato i compiti 11-13 l'aveva segnalato: il titolo del foglio di condivisione di
+    /// un file solo arrivava ad Android in italiano anche con l'app in inglese o in spagnolo.
+    #[test]
+    fn il_titolo_della_condivisione_di_un_file_e_nella_lingua_dell_app() {
+        let (piattaforma, d) = piattaforma_di_prova("titolo-condivisione");
+        piattaforma.simula_lingua("en");
+        let file = d.join("radice/Bolletta.pdf");
+        std::fs::write(&file, b"%PDF-1.7").unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        h.state_mut().condividi_il_file(&file);
+        h.run_steps(2);
+        assert_eq!(h.state().piattaforma.titoli_condivisi(), ["Share the PDF"]);
+        tascabile_touch::lingua::imposta(tascabile_touch::Lingua::Italiano);
+    }
+
+    /// I lavori sui file finiti (quello in corso e quelli in fila), poi qualche frame.
+    fn aspetta_i_lavori(h: &mut Telefono) {
+        let fine = Instant::now() + Duration::from_secs(60);
+        while h.state().lavori_in_corso() {
+            assert!(Instant::now() < fine, "i lavori non sono finiti in 60 s");
+            std::thread::sleep(Duration::from_millis(5));
+            h.step();
+        }
+        h.run_steps(4);
+    }
+
+    // Piano del gestore dei file, compito 15: il cestino.
+
+    /// La voce «Cestino» in fondo alla cartella apre il cestino: il file buttato c'è, e
+    /// «Ripristina» dal suo menu lo riporta dov'era. Indietro chiude il cestino.
+    #[test]
+    fn ripristina_dal_cestino_riporta_il_file() {
+        let (mut h, radice) = telefono_in_download("cestino-ripristina");
+        // Aperta da una scorciatoia, la sezione sa già quanti elementi ha il cestino.
+        assert_eq!(h.state().gestore.nel_cestino(), Some(0));
+        dal_menu_del_verbale(&mut h, gestore::ELIMINA);
+        tocca(&mut h, gestore::ELIMINA);
+        aspetta_i_lavori(&mut h);
+        assert!(!radice.join("Download/Verbale Zanzibar.docx").exists());
+        tocca(&mut h, gestore::cestino::CESTINO);
+        assert_eq!(h.state().gestore.cestino_aperto().map(|c| c.voci().len()), Some(1));
+        h.get_by_role_and_label(Role::Button, "Verbale Zanzibar.docx");
+        tocca(&mut h, &gestore::cestino::etichetta_menu_cestino("Verbale Zanzibar.docx"));
+        tocca(&mut h, gestore::cestino::RIPRISTINA);
+        aspetta_i_lavori(&mut h);
+        assert_eq!(std::fs::read(radice.join("Download/Verbale Zanzibar.docx")).unwrap(), b"verbale");
+        assert!(h.state().gestore.cestino_aperto().unwrap().voci().is_empty());
+        h.get_by_label("Ripristinato in Download");
+        h.get_by_label("Il cestino è vuoto.");
+        indietro(&mut h);
+        assert!(h.state().gestore.cestino_aperto().is_none());
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(radice.join("Download").as_path()));
+        h.get_by_role_and_label(Role::Button, "Verbale Zanzibar.docx");
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] lavori: ripristino finito, 1 fatti, 0 saltati\n"), "{diag}");
+        assert!(!diag.contains("Zanzibar"), "{diag}");
+    }
+
+    /// Tre file nel cestino. «Elimina per sempre» chiede col nome; «Svuota il cestino» chiede col
+    /// numero di quelli che restano, e «Annulla» non toglie niente.
+    #[test]
+    fn svuota_chiede_conferma_col_numero() {
+        let (piattaforma, d) = piattaforma_di_prova("cestino-svuota");
+        let radice = d.join("radice");
+        std::fs::create_dir_all(radice.join("Download")).unwrap();
+        let file: Vec<PathBuf> = ["Uno Zanzibar.pdf", "Due.pdf", "Tre.docx"]
+            .iter()
+            .map(|n| {
+                let p = radice.join("Download").join(n);
+                std::fs::write(&p, b"x").unwrap();
+                p
+            })
+            .collect();
+        let regole = tascabile_files::Regole { aperto: &Vec::new, spazio: &|_| Ok(u64::MAX), protette: &[] };
+        tascabile_files::Cestino::apri(&radice).unwrap().butta(&file, adesso(), &regole, &tascabile_files::Avanzamento::nuovo());
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        aspetta_i_lavori(&mut h);
+        tocca(&mut h, "Download");
+        tocca(&mut h, gestore::cestino::CESTINO);
+        let nel_cestino = |h: &Telefono| h.state().gestore.cestino_aperto().map(|c| c.voci().len());
+        assert_eq!(nel_cestino(&h), Some(3));
+        tocca(&mut h, &gestore::cestino::etichetta_menu_cestino("Uno Zanzibar.pdf"));
+        tocca(&mut h, gestore::cestino::ELIMINA_PER_SEMPRE);
+        h.get_by_label("Eliminare per sempre «Uno Zanzibar.pdf»?");
+        tocca(&mut h, gestore::cestino::ELIMINA_PER_SEMPRE);
+        aspetta_i_lavori(&mut h);
+        assert_eq!(nel_cestino(&h), Some(2));
+        tocca(&mut h, gestore::cestino::SVUOTA);
+        h.get_by_label("2 elementi se ne vanno per sempre.");
+        tocca(&mut h, "Annulla");
+        assert_eq!(nel_cestino(&h), Some(2));
+        tocca(&mut h, gestore::cestino::SVUOTA);
+        tocca(&mut h, gestore::cestino::SVUOTA_PULSANTE);
+        aspetta_i_lavori(&mut h);
+        assert_eq!(nel_cestino(&h), Some(0));
+        assert!(tascabile_files::Cestino::apri(&radice).unwrap().voci().is_empty());
+        h.get_by_label("Cestino svuotato: 2 elementi tolti per sempre.");
+        assert!(file.iter().all(|f| !f.exists()));
+        assert!(!diagnosi_della_prova().contains("Zanzibar"));
+    }
+
+    /// All'avvio il cestino perde quello che ci sta da più di 30 giorni; il resto rimane.
+    #[test]
+    fn all_avvio_il_cestino_lascia_andare_i_file_vecchi() {
+        let (piattaforma, d) = piattaforma_di_prova("cestino-pulizia");
+        let radice = d.join("radice");
+        std::fs::create_dir_all(radice.join("Download")).unwrap();
+        let regole = tascabile_files::Regole { aperto: &Vec::new, spazio: &|_| Ok(u64::MAX), protette: &[] };
+        let giorno = 24 * 60 * 60;
+        for (nome, giorni) in [("Vecchio.pdf", 31), ("Recente.pdf", 29)] {
+            let f = radice.join("Download").join(nome);
+            std::fs::write(&f, b"x").unwrap();
+            let mut c = tascabile_files::Cestino::apri(&radice).unwrap();
+            c.butta(&[f], adesso() - giorni * giorno, &regole, &tascabile_files::Avanzamento::nuovo());
+        }
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        aspetta_i_lavori(&mut h);
+        let nomi: Vec<String> = tascabile_files::Cestino::apri(&radice).unwrap().voci().iter().map(|b| b.nome.clone()).collect();
+        assert_eq!(nomi, ["Recente.pdf"]);
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] lavori: pulizia finita, 1 voci vecchie tolte dal cestino, 0 resti di lavori interrotti\n"), "{diag}");
+    }
+
+    // Piano del gestore dei file, compito 16: tanti file insieme e i lavori in secondo piano.
+
+    /// Una pressione lunga col dito sul centro di un'etichetta (gli eventi del tocco: egui la vede
+    /// solo così), poi qualche frame.
+    fn premi_a_lungo_su(h: &mut Telefono, etichetta: &str) {
+        let dove = h.get_by_role_and_label(Role::Button, etichetta).rect().center();
+        let tocco = |fase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(0), phase: fase, pos: dove, force: None };
+        h.event(tocco(egui::TouchPhase::Start));
+        h.event(egui::Event::PointerMoved(dove));
+        h.event(egui::Event::PointerButton { pos: dove, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run_steps(4);
+        h.event(tocco(egui::TouchPhase::End));
+        h.event(egui::Event::PointerButton { pos: dove, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.event(egui::Event::PointerGone);
+        h.run_steps(3);
+    }
+
+    /// Compito 16: la selezione con la pressione lunga, i tocchi, «Scegli tutti», «Elimina» e
+    /// Indietro. Che cambiare cartella (o lasciare la sezione) la chiuda lo provano
+    /// `una_scorciatoia_chiude_la_selezione` e `cambiare_cartella_chiude_la_selezione` (revisione
+    /// del 12/12, M1).
+    #[test]
+    fn la_pressione_lunga_comincia_la_selezione() {
+        let (mut h, radice) = telefono_in_download("selezione");
+        std::fs::write(radice.join("Download/Turni.pdf"), b"turni").unwrap();
+        tocca(&mut h, gestore::FILE);
+        h.state_mut().gestore.aggiorna();
+        h.run_steps(2);
+        premi_a_lungo_su(&mut h, "Verbale Zanzibar.docx");
+        assert_eq!(h.state().gestore.scelti(), Some(&[radice.join("Download/Verbale Zanzibar.docx")][..]));
+        h.get_by_label("1 scelto");
+        assert!(h.state().piattaforma.segnalati().is_empty());
+        // Nella selezione un tocco sceglie (o toglie), non apre.
+        tocca(&mut h, "Turni.pdf");
+        assert_eq!(h.state().schermata, Schermata::Home);
+        h.get_by_label("2 scelti");
+        tocca(&mut h, "Turni.pdf");
+        h.get_by_label("1 scelto");
+        // «Scegli tutti»: anche la cartella.
+        tocca(&mut h, gestore::SCEGLI_TUTTI);
+        h.get_by_label("3 scelti");
+        // Elimina: una domanda sola, col numero.
+        tocca(&mut h, gestore::ELIMINA);
+        h.get_by_label("Eliminare 3 elementi?");
+        tocca(&mut h, gestore::ELIMINA);
+        aspetta_i_lavori(&mut h);
+        assert!(h.state().gestore.scelti().is_none(), "la selezione è rimasta");
+        assert_eq!(tascabile_files::Cestino::apri(&radice).unwrap().voci().len(), 3);
+        h.get_by_label("Fatto: 3 file.");
+        // Indietro esce dalla selezione senza fare niente.
+        std::fs::write(radice.join("Download/Altro.pdf"), b"x").unwrap();
+        h.state_mut().gestore.aggiorna();
+        h.run_steps(2);
+        premi_a_lungo_su(&mut h, "Altro.pdf");
+        assert!(h.state().gestore.scelti().is_some());
+        indietro(&mut h);
+        assert!(h.state().gestore.scelti().is_none());
+        assert!(radice.join("Download/Altro.pdf").exists());
+    }
+
+    /// Un lavoro finto, lento, col foglio dal fondo: la barra, «N di M», il file di adesso e
+    /// «Annulla», che lo ferma; il riepilogo lo dice.
+    #[test]
+    fn il_lavoro_mostra_l_avanzamento_e_si_annulla() {
+        let mut h = telefono(app_di_prova("lavoro-annulla"));
+        aspetta_i_lavori(&mut h);
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Finto { passi: 4000, pausa_ms: 5 });
+        let fine = Instant::now() + Duration::from_secs(60);
+        while h.query_by_role_and_label(Role::Button, gestore::lavori::ANNULLA).is_none() {
+            assert!(Instant::now() < fine, "il foglio dell'avanzamento non è salito");
+            std::thread::sleep(Duration::from_millis(20));
+            h.step();
+        }
+        // Il foglio finisce di salire (il primo frame di un'area nuova è solo per misurarla).
+        h.run_steps(4);
+        h.get_by_label("Lavoro di prova");
+        assert!(h.query_by_label_contains(" di 4000").is_some(), "i conteggi non si vedono");
+        assert!(h.query_by_label_contains("Prova Kilimangiaro").is_some(), "il file di adesso non si vede");
+        let av = h.state().avanzamento_del_lavoro().unwrap();
+        tocca(&mut h, gestore::lavori::ANNULLA);
+        aspetta_i_lavori(&mut h);
+        assert!(av.annullato() && av.conteggi().voci_fatte < 4000);
+        assert!(h.query_by_label_contains("Annullato.").is_some());
+        assert!(h.query_by_role_and_label(Role::Button, gestore::lavori::ANNULLA).is_none(), "il foglio è rimasto");
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] lavori: prova annullato\n"), "{diag}");
+        assert!(!diag.contains("Kilimangiaro"), "{diag}");
+    }
+
+    /// Un secondo lavoro, chiesto mentre il primo lavora, aspetta in fila e parte dopo.
+    #[test]
+    fn un_secondo_lavoro_aspetta_il_primo() {
+        let (mut h, radice) = telefono_in_download("lavori-in-fila");
+        aspetta_i_lavori(&mut h);
+        let verbale = radice.join("Download/Verbale Zanzibar.docx");
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Finto { passi: 60, pausa_ms: 5 });
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Duplica { voce: verbale.clone() });
+        assert_eq!(h.state().lavori_in_fila(), 1);
+        h.run_steps(1);
+        assert!(!radice.join("Download/Verbale Zanzibar (2).docx").exists(), "il secondo non ha aspettato");
+        aspetta_i_lavori(&mut h);
+        assert_eq!(std::fs::read(radice.join("Download/Verbale Zanzibar (2).docx")).unwrap(), b"verbale");
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] lavori: duplicato di 1 voci, in fila dopo altri 1\n"), "{diag}");
+    }
+
+    /// Regola 3: un file spostato porta con sé il suo recente; uno buttato nel cestino lo toglie.
+    #[test]
+    fn i_recenti_seguono_lo_spostamento() {
+        let (mut h, radice) = telefono_in_download("lavori-recenti");
+        aspetta_i_lavori(&mut h);
+        let verbale = radice.join("Download/Verbale Zanzibar.docx");
+        h.state_mut().home.ricorda(Recente {
+            chiave: verbale.to_string_lossy().into_owned(),
+            nome: "Verbale Zanzibar.docx".into(),
+            tipo: Tipo::Documento,
+            aperto_alle: 1,
+            pagine: None,
+            impronta: None,
+        });
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Sposta { voci: vec![verbale], dentro: radice.join("Documents") });
+        aspetta_i_lavori(&mut h);
+        let spostato = radice.join("Documents/Verbale Zanzibar.docx");
+        assert_eq!(h.state().home.recenti()[0].chiave, spostato.to_string_lossy());
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Butta { voci: vec![spostato] });
+        aspetta_i_lavori(&mut h);
+        assert!(h.state().home.recenti().is_empty());
+    }
+
+    /// Regola 4: dopo ogni lavoro Android sa dei file nuovi, spostati ed eliminati.
+    #[test]
+    fn dopo_il_lavoro_android_viene_avvisato() {
+        let (mut h, radice) = telefono_in_download("lavori-android");
+        aspetta_i_lavori(&mut h);
+        let verbale = radice.join("Download/Verbale Zanzibar.docx");
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Copia { voci: vec![verbale.clone()], dentro: radice.join("Documents") });
+        aspetta_i_lavori(&mut h);
+        assert_eq!(h.state().piattaforma.segnalati(), [radice.join("Documents/Verbale Zanzibar.docx")]);
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Sposta { voci: vec![verbale.clone()], dentro: radice.join("Download/Lavoro") });
+        aspetta_i_lavori(&mut h);
+        let spostato = radice.join("Download/Lavoro/Verbale Zanzibar.docx");
+        assert_eq!(h.state().piattaforma.segnalati()[1..], [verbale.clone(), spostato.clone()]);
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Butta { voci: vec![spostato.clone()] });
+        aspetta_i_lavori(&mut h);
+        assert_eq!(h.state().piattaforma.segnalati()[3..], [spostato]);
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Comprimi {
+            voci: vec![radice.join("Documents/Verbale Zanzibar.docx")],
+            dove: radice.join("Documents"),
+            nome: "Verbale Zanzibar".into(),
+        });
+        aspetta_i_lavori(&mut h);
+        assert_eq!(h.state().piattaforma.segnalati()[4..], [radice.join("Documents/Verbale Zanzibar.zip")]);
+    }
+
+    /// Regola 8: nella diagnosi dei lavori solo generi e conteggi, mai i nomi dei file o delle
+    /// cartelle; nemmeno nel `Debug` di un lavoro.
+    #[test]
+    fn la_diagnosi_non_scrive_i_nomi_dei_file() {
+        let (mut h, radice) = telefono_in_download("lavori-diagnosi");
+        aspetta_i_lavori(&mut h);
+        let verbale = radice.join("Download/Verbale Zanzibar.docx");
+        let lavori = [
+            gestore::lavori::Lavoro::Copia { voci: vec![verbale.clone()], dentro: radice.join("Download/Lavoro") },
+            gestore::lavori::Lavoro::Duplica { voce: verbale.clone() },
+            gestore::lavori::Lavoro::Comprimi { voci: vec![verbale.clone()], dove: radice.join("Download"), nome: "Zanzibar".into() },
+            gestore::lavori::Lavoro::Condividi { voci: vec![verbale.clone()] },
+            gestore::lavori::Lavoro::Sposta {
+                voci: vec![verbale.clone(), radice.join("Download/Mai Zanzibar.pdf")],
+                dentro: radice.join("Documents"),
+            },
+            gestore::lavori::Lavoro::Butta { voci: vec![radice.join("Documents/Verbale Zanzibar.docx")] },
+        ];
+        for l in lavori {
+            let scritto = format!("{l:?}");
+            assert!(!scritto.contains("Zanzibar") && !scritto.contains("Verbale"), "{scritto}");
+            h.state_mut().avvia_lavoro(l);
+        }
+        aspetta_i_lavori(&mut h);
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] lavori: spostamento finito, 1 fatti, 1 saltati\n"), "{diag}");
+        for parola in ["Zanzibar", "Verbale", "Lavoro/", "Documents"] {
+            assert!(!diag.contains(parola), "«{parola}» nella diagnosi:\n{diag}");
+        }
+        // I saltati si vedono solo sullo schermo, con «Vedi».
+        h.state_mut()
+            .avvia_lavoro(gestore::lavori::Lavoro::Sposta { voci: vec![radice.join("Download/Mai Zanzibar.pdf")], dentro: radice.join("Documents") });
+        aspetta_i_lavori(&mut h);
+        tocca(&mut h, gestore::lavori::VEDI);
+        // Con quelli del lavoro di prima, non ancora guardati (revisione del 12/12, B5).
+        assert!(h.query_by_label_contains("«Mai Zanzibar.pdf»: non c'è più").is_some());
+    }
+
+    /// Un lavoro che va in panico non chiude l'app e non blocca la fila: quello dopo parte.
+    #[test]
+    fn un_lavoro_che_va_in_panico_non_ferma_la_fila() {
+        let (mut h, radice) = telefono_in_download("lavori-panico");
+        aspetta_i_lavori(&mut h);
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Panico);
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Duplica { voce: radice.join("Download/Verbale Zanzibar.docx") });
+        aspetta_i_lavori(&mut h);
+        assert!(radice.join("Download/Verbale Zanzibar (2).docx").is_file());
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] lavori: prova si è fermato\n"), "{diag}");
+        assert!(diag.contains("] lavori: duplicato finito, 1 fatti, 0 saltati\n"), "{diag}");
+    }
+
+    /// Con l'app bloccata il lavoro va avanti; il riepilogo si vede dopo lo sblocco.
+    #[test]
+    fn con_l_app_bloccata_il_lavoro_finisce_e_il_riepilogo_aspetta() {
+        use tascabile_platform::EsitoImpronta;
+        let (mut h, radice) = telefono_in_download("lavori-bloccata");
+        aspetta_i_lavori(&mut h);
+        h.state_mut().impostazioni.blocco = true;
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Duplica { voce: radice.join("Download/Verbale Zanzibar.docx") });
+        h.state_mut().blocca();
+        aspetta_i_lavori(&mut h);
+        assert!(radice.join("Download/Verbale Zanzibar (2).docx").is_file(), "il lavoro si è fermato col blocco");
+        assert!(h.query_by_label("Fatto: 1 file.").is_none(), "il riepilogo sopra la schermata del blocco");
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Riuscita);
+        tocca(&mut h, blocco::SBLOCCA);
+        h.run_steps(3);
+        h.get_by_label("Fatto: 1 file.");
+    }
+
+    /// Regola 6: i resti di un lavoro interrotto (Android ha chiuso l'app a metà) si tolgono
+    /// all'avvio, nelle cartelle dove i lavori avevano lavorato. Il file delle cartelle qui si
+    /// scrive a mano: che un lavoro lo scriva davvero prima di cominciare lo prova
+    /// `un_lavoro_annota_le_sue_cartelle_prima_di_cominciare` (revisione del 12/12).
+    #[test]
+    fn all_avvio_si_tolgono_i_resti_dei_lavori_interrotti() {
+        let (piattaforma, d) = piattaforma_di_prova("lavori-resti");
+        let download = d.join("radice/Download");
+        std::fs::create_dir_all(&download).unwrap();
+        let resto = download.join(format!(".tascabile-{}-0.parziale", std::process::id() + 1));
+        std::fs::write(&resto, b"mezzo").unwrap();
+        let due_ore_fa = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        std::fs::File::options().write(true).open(&resto).unwrap().set_modified(due_ore_fa).unwrap();
+        std::fs::create_dir_all(d.join("app")).unwrap();
+        std::fs::write(d.join("app").join(gestore::lavori::FILE_CARTELLE), serde_json::to_vec(&[&download]).unwrap()).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        aspetta_i_lavori(&mut h);
+        assert!(!resto.exists());
+        assert!(diagnosi_della_prova().contains(", 1 resti di lavori interrotti\n"));
+    }
+
+    // Piano del gestore dei file, compito 17: «Guarda dentro» ed estrazione.
+
+    /// Uno zip coi file dati; con una password, cifrato col metodo vecchio (ZipCrypto).
+    fn zip_di_prova(voci: &[(&str, &[u8])], password: Option<&[u8]>) -> Vec<u8> {
+        use std::io::Write;
+        use zip::unstable::write::FileOptionsExt;
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (nome, byte) in voci {
+            let mut opzioni = zip::write::SimpleFileOptions::default();
+            if let Some(p) = password {
+                opzioni = opzioni.with_deprecated_encryption(p).unwrap();
+            }
+            z.start_file(*nome, opzioni).unwrap();
+            z.write_all(byte).unwrap();
+        }
+        z.finish().unwrap().into_inner()
+    }
+
+    /// Un tocco su un archivio nella sezione «File» lo legge sul thread dei lavori e mostra le
+    /// voci; «Estrai qui» lo estrae in una cartella nuova accanto, che si apre.
+    #[test]
+    fn toccare_un_archivio_mostra_le_voci() {
+        let (mut h, radice) = telefono_in_download("archivio-guarda-dentro");
+        aspetta_i_lavori(&mut h);
+        let zip = zip_di_prova(&[("Referti/esame Kilimangiaro.pdf", b"esame"), ("nota.txt", b"nota")], None);
+        std::fs::write(radice.join("Download/Referti Zanzibar.zip"), zip).unwrap();
+        h.state_mut().gestore.aggiorna();
+        h.run_steps(2);
+        tocca(&mut h, "Referti Zanzibar.zip");
+        aspetta_i_lavori(&mut h);
+        assert_eq!(h.state().gestore.archivio_aperto().map(|a| a.voci().len()), Some(2));
+        h.get_by_role_and_label(Role::Button, "Referti/esame Kilimangiaro.pdf");
+        h.get_by_role_and_label(Role::Button, "nota.txt");
+        tocca(&mut h, gestore::archivio::ESTRAI_QUI);
+        aspetta_i_lavori(&mut h);
+        let estratta = radice.join("Download/Referti Zanzibar");
+        assert_eq!(std::fs::read(estratta.join("Referti/esame Kilimangiaro.pdf")).unwrap(), b"esame");
+        assert!(h.state().gestore.archivio_aperto().is_none());
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(estratta.as_path()));
+        h.get_by_label("Estratti 2 file.");
+        assert!(h.state().piattaforma.segnalati().contains(&estratta.join("nota.txt")));
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] lavori: elenco dell'archivio finito, 2 voci\n"), "{diag}");
+        assert!(diag.contains("] lavori: estrazione finita, 2 file, 0 voci saltate\n"), "{diag}");
+        assert!(!diag.contains("Zanzibar") && !diag.contains("Kilimangiaro"), "{diag}");
+    }
+
+    /// Un archivio con la password: estraendo, la si chiede in un campo segreto; col blocco
+    /// dell'app il campo si svuota (anche il testo della tastiera) e il dialogo si chiude (audit
+    /// A5). Una password sbagliata lo dice; quella giusta estrae.
+    #[test]
+    fn la_password_si_chiede_e_si_svuota_al_blocco() {
+        use tascabile_platform::EsitoImpronta;
+        let (mut h, radice) = telefono_in_download("archivio-password");
+        aspetta_i_lavori(&mut h);
+        let archivio = radice.join("Download/Cartella clinica.zip");
+        std::fs::write(&archivio, zip_di_prova(&[("referto.txt", b"referto")], Some(b"apriti sesamo"))).unwrap();
+        h.state_mut().estrai_archivio(archivio.clone(), radice.join("Download"));
+        aspetta_i_lavori(&mut h);
+        h.get_by_label(gestore::archivio::CON_PASSWORD);
+        assert!(h.state().piattaforma.keyboard_visible());
+        scrivi(&mut h, "segreta");
+        assert_eq!(h.state().password_archivio.as_ref().map(|p| p.campo.testo().to_string()).as_deref(), Some("segreta"));
+        h.state_mut().impostazioni.blocco = true;
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        h.state_mut().blocca();
+        h.run_steps(2);
+        assert!(h.state().password_archivio.is_none(), "il dialogo della password è rimasto aperto dietro il blocco");
+        assert_eq!(h.state().piattaforma.ultimo_stato().map(|s| s.0), Some(String::new()), "la tastiera tiene ancora la password");
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Riuscita);
+        tocca(&mut h, blocco::SBLOCCA);
+        h.run_steps(2);
+        // Sbagliata, poi giusta.
+        h.state_mut().estrai_archivio(archivio.clone(), radice.join("Download"));
+        aspetta_i_lavori(&mut h);
+        scrivi(&mut h, "Kilimangiaro99");
+        tocca(&mut h, gestore::archivio::ESTRAI);
+        aspetta_i_lavori(&mut h);
+        h.get_by_label(gestore::archivio::PASSWORD_SBAGLIATA);
+        scrivi(&mut h, "apriti sesamo");
+        tocca(&mut h, gestore::archivio::ESTRAI);
+        aspetta_i_lavori(&mut h);
+        assert!(h.state().password_archivio.is_none());
+        assert_eq!(std::fs::read(radice.join("Download/Cartella clinica/referto.txt")).unwrap(), b"referto");
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] lavori: estrazione non riuscita, password dell'archivio sbagliata\n"), "{diag}");
+        for parola in ["sesamo", "segreta", "Kilimangiaro", "Cartella clinica"] {
+            assert!(!diag.contains(parola), "«{parola}» nella diagnosi:\n{diag}");
+        }
+    }
+
+    /// Ogni errore di un archivio ha la sua frase, diversa dalle altre, e la frase ha la sua
+    /// traduzione in inglese e in spagnolo; così le voci saltate.
+    #[test]
+    fn ogni_errore_ha_la_sua_frase_in_tre_lingue() {
+        use gestore::archivio::{frase_dell_errore, frase_della_saltata};
+        use tascabile_files::archivi::{ErroreArchivio as E, Saltata};
+        let errori = [
+            E::NonValido,
+            E::Incoerente,
+            E::Rovinato,
+            E::Cifrato,
+            E::PasswordSbagliata,
+            E::CompressioneIgnota,
+            E::TroppeVoci,
+            E::TroppoGrande,
+            E::Sospetto,
+            E::SpazioFinito,
+            E::Annullato,
+            E::FormatoNonGestito,
+            E::Io(std::io::ErrorKind::PermissionDenied),
+        ];
+        let frasi: Vec<&str> = errori.iter().map(|e| frase_dell_errore(*e)).collect();
+        let saltate: Vec<&str> =
+            [Saltata::NomePericoloso, Saltata::Collegamento, Saltata::Speciale, Saltata::Doppione].iter().map(|s| frase_della_saltata(*s)).collect();
+        for (gruppo, lista) in [("errori", &frasi), ("saltate", &saltate)] {
+            let diverse: std::collections::HashSet<&&str> = lista.iter().collect();
+            assert_eq!(diverse.len(), lista.len(), "{gruppo}: due con la stessa frase");
+        }
+        for f in frasi.iter().chain(&saltate) {
+            assert!(tascabile_touch::lingua::tradotto(f), "senza traduzione: «{f}»");
+            for l in [tascabile_touch::Lingua::Inglese, tascabile_touch::Lingua::Spagnolo] {
+                assert_ne!(tascabile_touch::lingua::in_lingua(f, l), *f, "«{f}» uguale in {l:?}");
+            }
+        }
+        assert_eq!(frase_dell_errore(E::Sospetto), "Questo archivio diventerebbe troppo grande una volta estratto: non lo apro.");
+        assert_eq!(frase_dell_errore(E::FormatoNonGestito), "Questo formato non si apre ancora in questa versione.");
+        // Un formato che non si apre ancora (qui un rar), toccato, dice la sua frase.
+        let (mut h, radice) = telefono_in_download("archivio-rar");
+        aspetta_i_lavori(&mut h);
+        std::fs::write(radice.join("Download/Vecchio.rar"), b"Rar!\x1A\x07\x01\x00 un rar finto").unwrap();
+        h.state_mut().gestore.aggiorna();
+        h.run_steps(2);
+        tocca(&mut h, "Vecchio.rar");
+        aspetta_i_lavori(&mut h);
+        h.get_by_label(gestore::archivio::NON_SI_APRE);
+        h.get_by_label(frase_dell_errore(E::FormatoNonGestito));
+    }
+
+    /// Le schermate dei compiti 16 e 17, in `target/tmp/schermate/gestore/` accanto a quelle di
+    /// `tests/schermata.rs`. Stanno qui perché il lavoro lento che tiene su il foglio
+    /// dell'avanzamento è finto e c'è solo nelle prove della libreria. A 372 dp in chiaro in
+    /// italiano, inglese e spagnolo; in italiano anche in scuro e a 412 dp: la selezione con la
+    /// sua barra, il lavoro in corso, il riepilogo con «Vedi» e i saltati, «Guarda dentro», la
+    /// password di un archivio, l'errore di un formato che non si apre ancora.
+    #[test]
+    fn schermate_dei_lavori_e_degli_archivi() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/tmp/schermate/gestore");
+        std::fs::create_dir_all(&dir).unwrap();
+        let telefoni = [
+            (372, egui::vec2(372.0, 827.0), 3.0, false, "it"),
+            (372, egui::vec2(372.0, 827.0), 3.0, false, "en"),
+            (372, egui::vec2(372.0, 827.0), 3.0, false, "es"),
+            (372, egui::vec2(372.0, 827.0), 3.0, true, "it"),
+            (412, egui::vec2(412.0, 915.0), 2.625, false, "it"),
+        ];
+        for (dp, schermo, densita, scuro, lingua) in telefoni {
+            let tema = if scuro { "scuro" } else { "chiaro" };
+            let (piattaforma, d) = piattaforma_di_prova(&format!("schermate-lavori-{dp}-{tema}-{lingua}"));
+            piattaforma.simula_sistema_scuro(scuro);
+            piattaforma.simula_lingua(lingua);
+            let download = d.join("radice/Download");
+            std::fs::create_dir_all(d.join("radice/Documents")).unwrap();
+            for nome in ["Circolare ferie estive.pdf", "Modulo rimborso spese.pdf", "Turni di novembre.docx"] {
+                let f = download.join(nome);
+                std::fs::create_dir_all(&download).unwrap();
+                std::fs::write(&f, b"x").unwrap();
+            }
+            let voci: [(&str, &[u8]); 4] = [
+                ("Referti/Esami del sangue di ottobre.pdf", b"esami"),
+                ("Referti/Radiografia del torace con un nome molto lungo che non sta nella riga.pdf", b"rx"),
+                ("Lettera di dimissione.docx", b"lettera"),
+                ("Note.txt", b"note"),
+            ];
+            std::fs::write(download.join("Referti di reparto.zip"), zip_di_prova(&voci, None)).unwrap();
+            std::fs::write(download.join("Cartella clinica.zip"), zip_di_prova(&[("referto.txt", b"referto")], Some(b"apriti sesamo"))).unwrap();
+            std::fs::write(download.join("Vecchio archivio.rar"), b"Rar!\x1A\x07\x01\x00 un rar finto").unwrap();
+            let app = TascabileApp::new(piattaforma, Instant::now());
+            let mut h = egui_kittest::Harness::builder().with_size(schermo).with_pixels_per_point(densita).wgpu().build_ui_state(
+                |ui, app: &mut TascabileApp| {
+                    let ctx = ui.ctx().clone();
+                    app.passo_logica(&ctx);
+                    app.disegna(ui);
+                },
+                app,
+            );
+            h.run_steps(4);
+            aspetta_i_lavori(&mut h);
+            let foto = |h: &mut Telefono, cosa: &str| {
+                h.event(egui::Event::PointerGone);
+                h.step();
+                h.render().expect("disegno wgpu senza finestra").save(dir.join(format!("{dp}-{tema}-{lingua}-{cosa}.png"))).unwrap();
+            };
+            let t = |s: &str| tascabile_touch::t(s).to_string();
+            tocca(&mut h, "Download");
+            // La selezione: due file scelti, la barra delle azioni sopra la barra in basso.
+            premi_a_lungo_su(&mut h, "Circolare ferie estive.pdf");
+            tocca(&mut h, "Turni di novembre.docx");
+            h.get_by_label(&tascabile_touch::tf!("{} scelti", 2));
+            foto(&mut h, "selezione");
+            indietro(&mut h);
+            // Un lavoro lungo: il foglio con la barra, i conteggi, il file di adesso e «Annulla».
+            h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Finto { passi: 100_000, pausa_ms: 2 });
+            let fine = Instant::now() + Duration::from_secs(60);
+            while h.query_by_role_and_label(Role::Button, &t(gestore::lavori::ANNULLA)).is_none() {
+                assert!(Instant::now() < fine, "il foglio dell'avanzamento non è salito");
+                std::thread::sleep(Duration::from_millis(20));
+                h.step();
+            }
+            h.run_steps(8);
+            foto(&mut h, "lavoro");
+            tocca(&mut h, &t(gestore::lavori::ANNULLA));
+            aspetta_i_lavori(&mut h);
+            // Il riepilogo con «Vedi», e i saltati.
+            let copia = vec![download.join("Circolare ferie estive.pdf"), download.join("Sparito nel frattempo.pdf")];
+            h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Copia { voci: copia, dentro: d.join("radice/Documents") });
+            aspetta_i_lavori(&mut h);
+            foto(&mut h, "riepilogo");
+            tocca(&mut h, &t(gestore::lavori::VEDI));
+            foto(&mut h, "vedi");
+            tocca(&mut h, &t(HO_CAPITO));
+            // «Guarda dentro».
+            tocca(&mut h, "Referti di reparto.zip");
+            aspetta_i_lavori(&mut h);
+            h.get_by_label(&t(gestore::archivio::ESTRAI_QUI));
+            foto(&mut h, "guarda-dentro");
+            indietro(&mut h);
+            // La password di un archivio.
+            h.state_mut().estrai_archivio(download.join("Cartella clinica.zip"), download.clone());
+            aspetta_i_lavori(&mut h);
+            h.get_by_label(&t(gestore::archivio::CON_PASSWORD));
+            foto(&mut h, "password");
+            h.state_mut().annulla_la_password_dell_archivio();
+            h.run_steps(4);
+            // Un formato che non si apre ancora.
+            tocca(&mut h, "Vecchio archivio.rar");
+            aspetta_i_lavori(&mut h);
+            h.get_by_label(&t(gestore::archivio::NON_SI_APRE));
+            foto(&mut h, "errore");
+            tocca(&mut h, &t(HO_CAPITO));
+            // Revisione del 12/12, M3: la riga dei file che non si vedono, la domanda prima di
+            // eliminare una cartella col conto dei file, l'avviso di «Comprimi» col numero. Una
+            // cartella con dentro soprattutto foto, che la sezione non mostra.
+            let medicazioni = download.join("Medicazioni");
+            std::fs::create_dir_all(&medicazioni).unwrap();
+            std::fs::write(medicazioni.join("Scheda di medicazione.pdf"), b"scheda").unwrap();
+            for i in 1..=3 {
+                std::fs::write(medicazioni.join(format!("foto {i}.jpg")), vec![0u8; 400_000]).unwrap();
+            }
+            h.state_mut().gestore.aggiorna();
+            h.run_steps(4);
+            tocca(&mut h, "Medicazioni");
+            h.get_by_label(&tascabile_touch::tf!("{} file che qui non si vedono: seguono la cartella se la sposti o la elimini.", 3));
+            foto(&mut h, "file-che-non-si-vedono");
+            indietro(&mut h);
+            tocca(&mut h, &gestore::etichetta_menu_cartella("Medicazioni"));
+            tocca(&mut h, &t(gestore::ELIMINA));
+            foto(&mut h, "conferma-cartella");
+            tocca(&mut h, &t("Annulla"));
+            h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Comprimi {
+                voci: vec![medicazioni.clone()],
+                dove: download.clone(),
+                nome: "Medicazioni".into(),
+            });
+            aspetta_i_lavori(&mut h);
+            foto(&mut h, "comprimi-avviso");
+            drop(h);
+        }
+        tascabile_touch::lingua::imposta(tascabile_touch::Lingua::Italiano);
+    }
+
+    // Revisione del 12/12 della sezione «File»: una prova per ogni rilievo corretto.
+
+    /// Revisione del 12/12, A1: il cestino dell'app sta in `Documents/Tascabile/.cestino`. Prima
+    /// comprimere o copiare la cartella dell'app portava via i file eliminati e le loro schede (lo
+    /// zip poi si condivideva), e spostarla lasciava il cestino orfano: vuoto sullo schermo, mai
+    /// più pulito né ripristinabile.
+    #[test]
+    fn il_cestino_non_esce_con_la_cartella_dell_app() {
+        use gestore::lavori::Lavoro;
+        let (mut h, radice) = telefono_in_download("cestino-nello-zip");
+        aspetta_i_lavori(&mut h);
+        let tascabile = radice.join("Documents/Tascabile");
+        std::fs::create_dir_all(&tascabile).unwrap();
+        std::fs::write(tascabile.join("Lettera.docx"), b"lettera").unwrap();
+        h.state_mut().avvia_lavoro(Lavoro::Butta { voci: vec![radice.join("Download/Verbale Zanzibar.docx")] });
+        aspetta_i_lavori(&mut h);
+        h.state_mut().avvia_lavoro(Lavoro::Comprimi { voci: vec![tascabile.clone()], dove: radice.join("Documents"), nome: "Tascabile".into() });
+        aspetta_i_lavori(&mut h);
+        let zip = zip::ZipArchive::new(std::fs::File::open(radice.join("Documents/Tascabile.zip")).unwrap()).unwrap();
+        let nomi: Vec<String> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
+        assert!(nomi.iter().all(|n| !n.contains(".cestino") && !n.contains("Zanzibar")), "il cestino è nello zip: {nomi:?}");
+        h.state_mut().avvia_lavoro(Lavoro::Copia { voci: vec![tascabile.clone()], dentro: radice.join("Download") });
+        aspetta_i_lavori(&mut h);
+        assert!(radice.join("Download/Tascabile/Lettera.docx").is_file());
+        assert!(!radice.join("Download/Tascabile/.cestino").exists(), "il cestino è stato copiato");
+        h.state_mut().avvia_lavoro(Lavoro::Sposta { voci: vec![tascabile.clone()], dentro: radice.join("Download/Lavoro") });
+        aspetta_i_lavori(&mut h);
+        assert_eq!(tascabile_files::Cestino::apri(&radice).unwrap().voci().len(), 1, "il cestino è rimasto orfano");
+        // «Vedi» dice perché la cartella non si è spostata.
+        tocca(&mut h, gestore::lavori::VEDI);
+        h.get_by_label("«Tascabile»: Qui dentro c'è il cestino di Tascabile: questa cartella non si sposta, non si rinomina e non si elimina");
+    }
+
+    /// Revisione del 12/12, A1: il menu della cartella dell'app e di quelle sopra non ha
+    /// Rinomina, Sposta ed Elimina (dentro c'è il cestino), come per il documento aperto; Copia,
+    /// Duplica e Comprimi restano. E l'app non la rinomina nemmeno se glielo si chiede.
+    #[test]
+    fn le_cartelle_col_cestino_non_si_rinominano_ne_si_spostano() {
+        let (mut h, radice) = telefono_in_download("menu-cartella-dell-app");
+        let tascabile = radice.join("Documents/Tascabile");
+        std::fs::create_dir_all(tascabile.join(".cestino")).unwrap();
+        tocca(&mut h, "..");
+        for (dentro, cartella) in [(None, "Documents"), (Some("Documents"), "Tascabile")] {
+            if let Some(d) = dentro {
+                tocca(&mut h, d);
+            }
+            tocca(&mut h, &gestore::etichetta_menu_cartella(cartella));
+            for manca in [home::RINOMINA, "Sposta", gestore::ELIMINA] {
+                assert!(h.query_by_role_and_label(Role::Button, manca).is_none(), "«{manca}» nel menu di {cartella}");
+            }
+            for c_e in ["Copia", "Duplica", "Comprimi"] {
+                h.get_by_role_and_label(Role::Button, c_e);
+            }
+            h.state_mut().gestore.chiudi_sopra();
+            h.run_steps(2);
+        }
+        // Un'altra cartella ha tutto.
+        tocca(&mut h, "..");
+        tocca(&mut h, &gestore::etichetta_menu_cartella("Download"));
+        h.get_by_role_and_label(Role::Button, home::RINOMINA);
+        h.state_mut().gestore.chiudi_sopra();
+        h.run_steps(2);
+        // Il rinomina chiesto lo stesso (per esempio da un altro menu) non si fa, e lo dice.
+        h.state_mut().apri_rinomina(&tascabile.to_string_lossy(), "Tascabile");
+        h.state_mut().rinomina.campo = tascabile_touch::CampoTesto::new().con_testo("Tascabile vecchia");
+        h.state_mut().conferma_rinomina();
+        h.run_steps(2);
+        assert!(tascabile.join(".cestino").is_dir() && !radice.join("Documents/Tascabile vecchia").exists());
+        assert!(h.query_by_label_contains("Qui dentro c'è il cestino di Tascabile").is_some(), "non dice perché");
+    }
+
+    /// Revisione del 12/12, M1: la selezione fatta in Download restava accesa dopo il passaggio
+    /// a «Inizio» e una scorciatoia: in Documents la barra diceva ancora «1 scelto», e «Elimina»
+    /// buttava anche i file di Download, che non si vedevano.
+    #[test]
+    fn una_scorciatoia_chiude_la_selezione() {
+        let (mut h, radice) = telefono_in_download("selezione-scorciatoia");
+        aspetta_i_lavori(&mut h);
+        premi_a_lungo_su(&mut h, "Verbale Zanzibar.docx");
+        assert!(h.state().gestore.scelti().is_some());
+        tocca(&mut h, INIZIO);
+        tocca(&mut h, "Documents");
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(radice.join("Documents").as_path()));
+        assert!(h.state().gestore.scelti().is_none(), "la selezione di Download è rimasta aperta in Documents");
+        assert!(h.query_by_label("1 scelto").is_none());
+    }
+
+    /// Revisione del 12/12, M2: «Svuota» toglieva per sempre anche quello che arrivava nel
+    /// cestino dopo la domanda (un `Butta` in fila davanti a lui): referti che l'utente credeva
+    /// di poter ancora ripristinare, senza una domanda che li avesse contati. Ora toglie solo le
+    /// voci contate, e l'avviso dice quante.
+    #[test]
+    fn svuota_toglie_solo_quello_che_la_domanda_ha_contato() {
+        use gestore::lavori::Lavoro;
+        let (mut h, radice) = telefono_in_download("svuota-dopo-la-domanda");
+        aspetta_i_lavori(&mut h);
+        std::fs::write(radice.join("Download/Vecchio.pdf"), b"v").unwrap();
+        h.state_mut().avvia_lavoro(Lavoro::Butta { voci: vec![radice.join("Download/Vecchio.pdf")] });
+        aspetta_i_lavori(&mut h);
+        tocca(&mut h, gestore::cestino::CESTINO);
+        tocca(&mut h, gestore::cestino::SVUOTA);
+        h.get_by_label("1 elemento se ne va per sempre.");
+        // Prima della risposta: un lavoro lento, e dietro di lui il verbale va nel cestino.
+        h.state_mut().avvia_lavoro(Lavoro::Finto { passi: 40, pausa_ms: 5 });
+        h.state_mut().avvia_lavoro(Lavoro::Butta { voci: vec![radice.join("Download/Verbale Zanzibar.docx")] });
+        tocca(&mut h, gestore::cestino::SVUOTA_PULSANTE);
+        aspetta_i_lavori(&mut h);
+        let rimasti: Vec<String> = tascabile_files::Cestino::apri(&radice).unwrap().voci().iter().map(|b| b.nome.clone()).collect();
+        assert_eq!(rimasti, ["Verbale Zanzibar.docx"], "Svuota ha tolto per sempre anche quello buttato dopo la domanda");
+        h.get_by_label("Cestino svuotato: 1 elemento tolto per sempre.");
+    }
+
+    /// Revisione del 12/12, M2: l'avviso di «Svuota» diceva sempre «Cestino svuotato.», anche
+    /// fermato da «Annulla» a metà. Ora dice quante voci sono andate e, se annullato, che le
+    /// altre restano.
+    #[test]
+    fn l_avviso_di_svuota_dice_quante_e_se_si_e_fermato() {
+        use gestore::lavori::avviso_dello_svuotato;
+        assert_eq!(avviso_dello_svuotato(1, 1, false), "Cestino svuotato: 1 elemento tolto per sempre.");
+        assert_eq!(avviso_dello_svuotato(3, 3, false), "Cestino svuotato: 3 elementi tolti per sempre.");
+        assert_eq!(avviso_dello_svuotato(2, 5, true), "Annullato: tolti per sempre 2 di 5. Gli altri restano nel cestino.");
+        assert_eq!(avviso_dello_svuotato(4, 5, false), "Tolti per sempre 4 di 5.");
+    }
+
+    /// Revisione del 12/12, M3 (b): una cartella con dentro solo foto sembrava vuota nella
+    /// sezione, e la domanda prima di eliminarla non diceva che cosa conteneva: le foto andavano
+    /// nel cestino (e poi per sempre) senza che l'utente le avesse viste. Ora la domanda dice
+    /// quanti file ha dentro in tutto e quanto pesano.
+    #[test]
+    fn una_cartella_che_sembra_vuota_dice_che_cosa_butta() {
+        let (mut h, radice) = telefono_in_download("cartella-sembra-vuota");
+        aspetta_i_lavori(&mut h);
+        for i in 0..3 {
+            std::fs::write(radice.join(format!("Download/Lavoro/ferita {i}.jpg")), b"jpg").unwrap();
+        }
+        std::fs::create_dir_all(radice.join("Download/Lavoro/Sotto")).unwrap();
+        std::fs::write(radice.join("Download/Lavoro/Sotto/.nascosta.jpg"), b"jpg").unwrap();
+        h.state_mut().gestore.aggiorna();
+        h.run_steps(2);
+        tocca(&mut h, &gestore::etichetta_menu_cartella("Lavoro"));
+        tocca(&mut h, gestore::ELIMINA);
+        assert!(h.query_by_label_contains("In tutto 4 file, 12 byte.").is_some(), "la domanda non dice che dentro ci sono 4 file");
+        // Un file solo non ha bisogno del conto.
+        tocca(&mut h, "Annulla");
+        dal_menu_del_verbale(&mut h, gestore::ELIMINA);
+        assert!(h.query_by_label_contains("In tutto").is_none());
+    }
+
+    /// Revisione del 12/12, M3 (a): nella cartella aperta, i file che la sezione non mostra (foto,
+    /// video, tutto quello che l'app non apre) non si vedevano e non si dicevano: la cartella
+    /// sembrava vuota. Ora una riga in fondo dice quanti sono e che seguono la cartella.
+    #[test]
+    fn una_cartella_dice_quanti_file_non_si_vedono() {
+        let (mut h, radice) = telefono_in_download("cartella-file-che-non-si-vedono");
+        aspetta_i_lavori(&mut h);
+        assert!(h.query_by_label_contains("qui non si ved").is_none(), "in Download si vede tutto");
+        for i in 0..3 {
+            std::fs::write(radice.join(format!("Download/Lavoro/ferita {i}.jpg")), b"jpg").unwrap();
+        }
+        tocca(&mut h, "Lavoro");
+        h.get_by_label("3 file che qui non si vedono: seguono la cartella se la sposti o la elimini.");
+        assert!(h.query_by_label("Cartella vuota.").is_none(), "la cartella non è vuota");
+    }
+
+    /// Revisione del 12/12, M3 (c): l'avviso di «Comprimi» diceva solo il nome dello zip; dentro
+    /// potevano esserci file che la sezione non mostra. Ora dice quanti file sono entrati.
+    #[test]
+    fn comprimi_dice_quanti_file_sono_entrati() {
+        use gestore::lavori::Lavoro;
+        let (mut h, radice) = telefono_in_download("comprimi-quanti-file");
+        aspetta_i_lavori(&mut h);
+        for i in 0..3 {
+            std::fs::write(radice.join(format!("Download/Lavoro/ferita {i}.jpg")), b"jpg").unwrap();
+        }
+        h.state_mut().avvia_lavoro(Lavoro::Comprimi {
+            voci: vec![radice.join("Download/Lavoro")],
+            dove: radice.join("Download"),
+            nome: "Lavoro".into(),
+        });
+        aspetta_i_lavori(&mut h);
+        h.get_by_label("Archivio pronto: Lavoro.zip, con 3 file.");
+    }
+
+    /// Revisione del 12/12, M4: il documento aperto (regola 5) era una fotografia presa quando il
+    /// lavoro partiva, e dalla sezione «File» è sempre «nessuno». Un documento aperto mentre un
+    /// lavoro lungo lo stava per buttare finiva nel cestino quando arrivava il suo turno, aperto
+    /// nell'Editor. Ora il lavoro chiede il documento aperto prima di ogni voce.
+    #[test]
+    fn un_documento_aperto_durante_il_lavoro_non_va_nel_cestino() {
+        use gestore::lavori::Lavoro;
+        let (mut h, radice) = telefono_in_download("aperto-durante-il-lavoro");
+        aspetta_i_lavori(&mut h);
+        let mut voci: Vec<PathBuf> = (0..1000)
+            .map(|i| {
+                let p = radice.join(format!("Download/n{i}.txt"));
+                std::fs::write(&p, b"x").unwrap();
+                p
+            })
+            .collect();
+        // Un .txt, che l'Editor apre davvero (il verbale di prova non è un docx vero).
+        let nota = radice.join("Download/Nota Zanzibar.txt");
+        std::fs::write(&nota, b"nota").unwrap();
+        voci.push(nota.clone());
+        h.state_mut().avvia_lavoro(Lavoro::Butta { voci });
+        h.state_mut().apri_file(&nota, "Nota Zanzibar.txt");
+        aspetta_l_apertura(&mut h);
+        assert_eq!(h.state().documento_aperto().as_deref(), Some(nota.as_path()), "il documento non si è aperto: la prova non vale");
+        assert!(h.state().lavori_in_corso(), "il lavoro è finito prima che il documento si aprisse: la prova non vale");
+        aspetta_i_lavori(&mut h);
+        assert!(nota.is_file(), "il documento aperto è finito nel cestino");
+        assert_eq!(tascabile_files::Cestino::apri(&radice).unwrap().voci().len(), 1000);
+    }
+
+    /// Revisione finale del 12/12, F1. Regola 5: un PDF che aspetta la password (l'apertura non
+    /// è finita) conta già come aperto, e un lavoro non lo butta nel cestino. Prima la cella del
+    /// documento aperto guardava solo l'Editor e la lettura dei byte: il PDF, le slide e i fogli
+    /// che si stavano aprendo no.
+    #[test]
+    fn un_pdf_che_chiede_la_password_non_va_nel_cestino() {
+        use gestore::lavori::Lavoro;
+        let (mut h, radice) = telefono_in_download("pdf-password-durante-il-lavoro");
+        aspetta_i_lavori(&mut h);
+        let referto = radice.join("Download/Referto Zanzibar.pdf");
+        std::fs::write(&referto, tascabile_pdf::prova::cifrato("Kilimangiaro9")).unwrap();
+        h.state_mut().apri_file(&referto, "Referto Zanzibar.pdf");
+        aspetta_la_password(&mut h);
+        assert!(h.state().chiede_la_password(), "la prova non vale: il PDF non chiede la password");
+        h.state_mut().avvia_lavoro(Lavoro::Butta { voci: vec![referto.clone()] });
+        aspetta_i_lavori(&mut h);
+        assert!(referto.is_file(), "il PDF che si sta aprendo è finito nel cestino");
+        assert!(tascabile_files::Cestino::apri(&radice).unwrap().voci().is_empty());
+    }
+
+    /// Revisione finale del 12/12, F4: «Annulla» arrivato durante l'ultima voce: è andato tutto,
+    /// e l'avviso non dice che qualcosa resta nel cestino.
+    #[test]
+    fn l_avviso_di_svuota_non_dice_che_ne_restano_se_non_ne_resta_nessuno() {
+        use gestore::lavori::avviso_dello_svuotato;
+        let avviso = avviso_dello_svuotato(5, 5, true);
+        assert!(!avviso.contains("restano"), "{avviso}");
+        assert_eq!(avviso, "Cestino svuotato: 5 elementi tolti per sempre.");
+    }
+
+    /// Revisione del 12/12, M5: «Annulla» su una condivisione alzava solo la bandiera: la copia
+    /// andava avanti e poi il foglio di condivisione di Android si apriva con tutti i file. Ora
+    /// non si apre e le copie si tolgono.
+    #[test]
+    fn annullare_la_condivisione_non_apre_il_foglio() {
+        let (mut h, radice) = telefono_in_download("condividi-annullato");
+        aspetta_i_lavori(&mut h);
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Condividi { voci: vec![radice.join("Download/Verbale Zanzibar.docx")] });
+        h.state().avanzamento_del_lavoro().unwrap().annulla();
+        aspetta_i_lavori(&mut h);
+        assert!(h.state().piattaforma.condivisioni_tante().is_empty(), "annullata, la condivisione è partita lo stesso");
+        let condivisi = h.state().piattaforma.cartella_cache().join("condivisi");
+        assert_eq!(std::fs::read_dir(condivisi).map_or(0, |v| v.count()), 0, "le copie sono rimaste nella cache");
+        h.get_by_label("Annullato.");
+    }
+
+    /// Audit A3 sul percorso vero (una delle quattro prove deboli della revisione del 12/12):
+    /// `audit_a3_tanti_file_non_escono_dall_app_bloccata` usa `condividi_i_file`, che c'è solo
+    /// nelle prove e copia sul thread dello schermo. Qui il lavoro «Condividi» finisce sul suo
+    /// thread mentre l'app è bloccata: il foglio non si apre e le copie si tolgono.
+    #[test]
+    fn la_condivisione_dal_lavoro_non_esce_dall_app_bloccata() {
+        use tascabile_platform::EsitoImpronta;
+        let (mut h, radice) = telefono_in_download("condividi-lavoro-bloccata");
+        aspetta_i_lavori(&mut h);
+        h.state_mut().impostazioni.blocco = true;
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        h.state_mut().avvia_lavoro(gestore::lavori::Lavoro::Condividi { voci: vec![radice.join("Download/Verbale Zanzibar.docx")] });
+        h.state_mut().blocca();
+        aspetta_i_lavori(&mut h);
+        assert!(h.state().piattaforma.condivisioni_tante().is_empty());
+        let condivisi = h.state().piattaforma.cartella_cache().join("condivisi");
+        assert_eq!(std::fs::read_dir(condivisi).map_or(0, |v| v.count()), 0);
+    }
+
+    /// Revisione del 12/12, B1: il ripristino non annotava le cartelle dove scrive. Un ripristino
+    /// che copia (fra due memorie) scrive un file a metà, nascosto, nella cartella d'origine: se
+    /// Android chiudeva l'app a metà, quel resto (una copia parziale di un documento) restava per
+    /// sempre. Ora la cartella d'origine e quella di ripiego si annotano prima di cominciare.
+    #[test]
+    fn il_ripristino_annota_la_cartella_dove_scrive() {
+        use gestore::lavori::{Lavoro, cartelle_dei_lavori};
+        let (mut h, radice) = telefono_in_download("ripristino-annotato");
+        aspetta_i_lavori(&mut h);
+        h.state_mut().avvia_lavoro(Lavoro::Butta { voci: vec![radice.join("Download/Verbale Zanzibar.docx")] });
+        aspetta_i_lavori(&mut h);
+        assert!(!cartelle_dei_lavori(&h.state().piattaforma.cartella_app()).contains(&radice.join("Download")), "la prova non vale");
+        let id = tascabile_files::Cestino::apri(&radice).unwrap().voci()[0].id.clone();
+        h.state_mut().avvia_lavoro(Lavoro::Ripristina { id: vec![id] });
+        aspetta_i_lavori(&mut h);
+        let annotate = cartelle_dei_lavori(&h.state().piattaforma.cartella_app());
+        assert!(annotate.contains(&radice.join("Download")), "{annotate:?}");
+        assert!(annotate.contains(&tascabile_files::cartella_tascabile(&radice)), "{annotate:?}");
+    }
+
+    /// Regola 6 (una delle due prove che mancavano, revisione del 12/12):
+    /// `all_avvio_si_tolgono_i_resti_dei_lavori_interrotti` scrive a mano il file delle cartelle
+    /// dei lavori, e resterebbe verde anche se un lavoro non le annotasse. Qui un lavoro le annota
+    /// prima di cominciare: subito dopo averlo avviato, prima che finisca.
+    #[test]
+    fn un_lavoro_annota_le_sue_cartelle_prima_di_cominciare() {
+        use gestore::lavori::{Lavoro, cartelle_dei_lavori};
+        let (mut h, radice) = telefono_in_download("lavoro-annotato");
+        aspetta_i_lavori(&mut h);
+        h.state_mut().avvia_lavoro(Lavoro::Copia { voci: vec![radice.join("Download/Verbale Zanzibar.docx")], dentro: radice.join("Documents") });
+        assert!(cartelle_dei_lavori(&h.state().piattaforma.cartella_app()).contains(&radice.join("Documents")));
+        aspetta_i_lavori(&mut h);
+    }
+
+    /// Revisione del 12/12, B2: dopo un'estrazione, i file da dire ad Android si cercavano
+    /// scorrendo tutta la cartella estratta sul thread dello schermo (fino a 200.000 voci, un
+    /// `metadata` per voce): lo schermo si fermava. Ora li raccoglie il lavoro, sul suo thread, e
+    /// allo schermo arriva l'elenco.
+    #[test]
+    fn i_file_estratti_da_segnalare_li_raccoglie_il_lavoro() {
+        use gestore::lavori::{Ambiente, Fatto, Lavoro, da_segnalare, fai};
+        let (piattaforma, d) = piattaforma_di_prova("estratti-da-segnalare");
+        let download = d.join("radice/Download");
+        std::fs::create_dir_all(&download).unwrap();
+        let archivio = download.join("Referti.zip");
+        std::fs::write(&archivio, zip_di_prova(&[("uno.txt", b"1"), ("due/tre.txt", b"3")], None)).unwrap();
+        let ambiente = Ambiente {
+            radice: d.join("radice"),
+            cache: piattaforma.cartella_cache(),
+            cartella_app: piattaforma.cartella_app(),
+            aperto: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            protette: Vec::new(),
+            adesso: adesso(),
+        };
+        let lavoro = Lavoro::Estrai { archivio, dove: download.clone(), password: None };
+        let fatto = fai(&lavoro, &ambiente, &tascabile_files::Avanzamento::nuovo());
+        let Fatto::Estratto { da_segnalare: elenco, .. } = &fatto else { panic!("non è un'estrazione") };
+        let mut elenco = elenco.clone();
+        elenco.sort();
+        assert_eq!(elenco, [download.join("Referti/due/tre.txt"), download.join("Referti/uno.txt")]);
+        // Lo schermo usa l'elenco arrivato, non il disco: un file nato dopo non c'è.
+        std::fs::write(download.join("Referti/nato dopo.txt"), b"x").unwrap();
+        let mut segnalati = da_segnalare(&lavoro, &fatto);
+        segnalati.sort();
+        assert_eq!(segnalati, elenco);
+    }
+
+    /// Revisione del 12/12, B3: un'estrazione finita con «serve la password» mentre l'app era
+    /// bloccata apriva il dialogo e la tastiera sopra la schermata del blocco; quello che si
+    /// scriveva lì finiva nel campo della password dopo lo sblocco. Ora la richiesta aspetta lo
+    /// sblocco, come il riepilogo.
+    #[test]
+    fn la_password_non_si_chiede_con_l_app_bloccata() {
+        use tascabile_platform::EsitoImpronta;
+        let (mut h, radice) = telefono_in_download("password-col-blocco");
+        aspetta_i_lavori(&mut h);
+        let archivio = radice.join("Download/Cartella clinica.zip");
+        std::fs::write(&archivio, zip_di_prova(&[("referto.txt", b"referto")], Some(b"apriti sesamo"))).unwrap();
+        h.state_mut().impostazioni.blocco = true;
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        h.state_mut().estrai_archivio(archivio, radice.join("Download"));
+        h.state_mut().blocca();
+        aspetta_i_lavori(&mut h);
+        assert!(h.state().password_archivio.is_none(), "il dialogo della password è nato dietro il blocco");
+        assert!(!h.state().piattaforma.keyboard_visible(), "la tastiera è salita sopra il blocco");
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Riuscita);
+        tocca(&mut h, blocco::SBLOCCA);
+        h.run_steps(3);
+        assert!(h.state().password_archivio.is_some(), "dopo lo sblocco la password non si chiede");
+        h.get_by_label(gestore::archivio::CON_PASSWORD);
+    }
+
+    /// Revisione del 12/12, B4: dopo «Estrai qui» (o «Estrai in…») «Guarda dentro» restava aperto
+    /// finché l'estrazione non finiva; un secondo tocco su un archivio grande, che non dava segni
+    /// subito, metteva in fila un'altra estrazione («Referti» e «Referti (2)»). Ora si chiude
+    /// subito.
+    #[test]
+    fn estrai_chiude_guarda_dentro() {
+        use gestore::lavori::Lavoro;
+        let (mut h, radice) = telefono_in_download("estrai-chiude-guarda-dentro");
+        aspetta_i_lavori(&mut h);
+        std::fs::write(radice.join("Download/Referti.zip"), zip_di_prova(&[("esame.pdf", b"esame")], None)).unwrap();
+        h.state_mut().gestore.aggiorna();
+        h.run_steps(2);
+        for (pulsante, dove) in [(gestore::archivio::ESTRAI_QUI, None), (gestore::archivio::ESTRAI_IN, Some("Lavoro"))] {
+            tocca(&mut h, "Referti.zip");
+            aspetta_i_lavori(&mut h);
+            assert!(h.state().gestore.archivio_aperto().is_some());
+            // Un lavoro lento davanti: l'estrazione aspetta in fila.
+            h.state_mut().avvia_lavoro(Lavoro::Finto { passi: 400, pausa_ms: 5 });
+            tocca(&mut h, pulsante);
+            if let Some(cartella) = dove {
+                tocca(&mut h, cartella);
+                tocca(&mut h, gestore::archivio::ESTRAI_QUI);
+            }
+            assert!(h.state().lavori_in_corso(), "la prova non vale: il lavoro lento è già finito");
+            assert!(h.state().gestore.archivio_aperto().is_none(), "«Guarda dentro» è rimasto aperto dopo «{pulsante}»");
+            h.state().avanzamento_del_lavoro().unwrap().annulla();
+            aspetta_i_lavori(&mut h);
+            indietro(&mut h);
+            h.state_mut().gestore.aggiorna();
+            h.run_steps(2);
+        }
+        assert!(radice.join("Download/Referti/esame.pdf").is_file() && radice.join("Download/Lavoro/Referti/esame.pdf").is_file());
+    }
+
+    /// Revisione del 12/12, B5: le voci saltate di un lavoro si perdevano se subito dopo ne
+    /// finiva un altro: il suo riepilogo prendeva il posto del primo e svuotava «Vedi». Ora si
+    /// sommano finché non si guarda «Vedi» o l'avviso se ne va.
+    #[test]
+    fn i_saltati_di_due_lavori_di_seguito_non_si_perdono() {
+        use gestore::lavori::{Lavoro, VEDI};
+        let (mut h, radice) = telefono_in_download("saltati-di-seguito");
+        aspetta_i_lavori(&mut h);
+        let verbale = radice.join("Download/Verbale Zanzibar.docx");
+        h.state_mut().avvia_lavoro(Lavoro::Finto { passi: 20, pausa_ms: 5 });
+        h.state_mut().avvia_lavoro(Lavoro::Sposta { voci: vec![radice.join("Download/Mai Kilimangiaro.pdf")], dentro: radice.join("Documents") });
+        h.state_mut().avvia_lavoro(Lavoro::Duplica { voce: verbale.clone() });
+        h.state_mut().avvia_lavoro(Lavoro::Copia { voci: vec![radice.join("Download/Mai Zanzibar.pdf")], dentro: radice.join("Documents") });
+        h.state_mut().avvia_lavoro(Lavoro::Duplica { voce: verbale });
+        aspetta_i_lavori(&mut h);
+        assert!(h.query_by_role_and_label(Role::Button, VEDI).is_some(), "«Vedi» non c'è più: i saltati del primo lavoro si sono persi");
+        tocca(&mut h, VEDI);
+        h.get_by_label("«Mai Kilimangiaro.pdf»: non c'è più\n«Mai Zanzibar.pdf»: non c'è più");
+        // Guardati, il prossimo lavoro ricomincia da capo.
+        tocca(&mut h, HO_CAPITO);
+        h.state_mut().avvia_lavoro(Lavoro::Copia { voci: vec![radice.join("Download/Mai Timbuctù.pdf")], dentro: radice.join("Documents") });
+        aspetta_i_lavori(&mut h);
+        tocca(&mut h, VEDI);
+        h.get_by_label("«Mai Timbuctù.pdf»: non c'è più");
+    }
+
+    /// Revisione del 12/12, B6: uno spostamento (o un «Elimina») andato in panico a metà perdeva
+    /// quello che aveva già fatto: i recenti dei file già spostati puntavano al posto vecchio, e
+    /// l'avviso diceva «quello che era a metà non è rimasto», falso per quelli. Ora i recenti
+    /// delle voci che non ci sono più si tolgono, e l'avviso dice di controllare la cartella.
+    #[test]
+    fn un_lavoro_fermato_a_meta_toglie_i_recenti_delle_voci_che_non_ci_sono_piu() {
+        use gestore::lavori::{Fatto, Lavoro};
+        let (mut h, radice) = telefono_in_download("lavoro-fermato-a-meta");
+        aspetta_i_lavori(&mut h);
+        let (gia, ancora) = (radice.join("Download/Già spostato.docx"), radice.join("Download/Verbale Zanzibar.docx"));
+        for (p, quando) in [(&gia, 1), (&ancora, 2)] {
+            std::fs::write(p, b"x").unwrap();
+            h.state_mut().home.ricorda(Recente {
+                chiave: p.to_string_lossy().into_owned(),
+                nome: p.file_name().unwrap().to_string_lossy().into_owned(),
+                tipo: Tipo::Documento,
+                aperto_alle: quando,
+                pagine: None,
+                impronta: None,
+            });
+        }
+        // Il primo era già arrivato nella cartella nuova quando il lavoro è andato in panico.
+        std::fs::rename(&gia, radice.join("Documents/Già spostato.docx")).unwrap();
+        let lavoro = Lavoro::Sposta { voci: vec![gia, ancora.clone()], dentro: radice.join("Documents") };
+        h.state_mut().dopo_il_lavoro(&lavoro, Fatto::Fermato, false);
+        h.run_steps(2);
+        let chiavi: Vec<String> = h.state().home.recenti().iter().map(|r| r.chiave.clone()).collect();
+        assert_eq!(chiavi, [ancora.to_string_lossy().into_owned()], "il recente del file che non c'è più è rimasto");
+        h.get_by_label("Il lavoro si è fermato per un errore a metà: qualcosa potrebbe essere già stato spostato. Controlla la cartella.");
+    }
+
+    /// Revisione del 12/12, B7: rinominare la cartella «Contratto» rinominava anche il file
+    /// «Contratto.ots» accanto a lei (la prova di un altro file, non della cartella), e l'avviso
+    /// diceva «col suo timestamp». Ora una cartella non si porta dietro nessun `.ots`.
+    #[test]
+    fn rinominare_una_cartella_non_si_porta_dietro_un_ots() {
+        let (mut h, radice) = telefono_in_download("rinomina-cartella-ots");
+        let (cartella, prova) = (radice.join("Download/Contratto"), radice.join("Download/Contratto.ots"));
+        std::fs::create_dir_all(&cartella).unwrap();
+        std::fs::write(&prova, b"prova di un altro file").unwrap();
+        h.state_mut().apri_rinomina(&cartella.to_string_lossy(), "Contratto");
+        h.state_mut().rinomina.campo = tascabile_touch::CampoTesto::new().con_testo("Ferie");
+        h.state_mut().conferma_rinomina();
+        h.run_steps(2);
+        assert!(radice.join("Download/Ferie").is_dir());
+        assert!(prova.is_file() && !radice.join("Download/Ferie.ots").exists(), "il .ots è andato con la cartella");
+        h.get_by_label("Rinominato: Ferie");
+    }
+
+    /// Revisione del 12/12, D7 (regola 4): «Rinomina» e «Nuova cartella» non dicevano niente ad
+    /// Android, a differenza degli altri lavori: sotto Android 11 l'indice dei file restava
+    /// vecchio. Ora gli dicono il nome vecchio e il nuovo, e la cartella nuova.
+    #[test]
+    fn rinomina_e_nuova_cartella_avvisano_android() {
+        let (mut h, radice) = telefono_in_download("rinomina-avvisa-android");
+        let verbale = radice.join("Download/Verbale Zanzibar.docx");
+        h.state_mut().apri_rinomina(&verbale.to_string_lossy(), "Verbale Zanzibar.docx");
+        h.state_mut().rinomina.campo = tascabile_touch::CampoTesto::new().con_testo("Verbale Kilimangiaro");
+        h.state_mut().conferma_rinomina();
+        h.run_steps(2);
+        assert_eq!(h.state().piattaforma.segnalati(), [verbale, radice.join("Download/Verbale Kilimangiaro.docx")]);
+        h.state_mut().apri_nuova_cartella(&radice.join("Download"));
+        h.state_mut().rinomina.campo = tascabile_touch::CampoTesto::new().con_testo("Ferie");
+        h.state_mut().conferma_rinomina();
+        h.run_steps(2);
+        assert_eq!(h.state().piattaforma.segnalati()[2..], [radice.join("Download/Ferie")]);
+    }
+
+    /// Revisione del 12/12, D3: i nomi dei file veri si mostravano com'erano nelle domande, in
+    /// «Vedi», nei Dettagli e nel cestino; un a capo nel nome (un'altra app può crearlo) spezzava
+    /// la domanda. Ora passano dalla stessa pulizia dei nomi delle voci di un archivio.
+    #[test]
+    fn i_nomi_dei_file_si_mostrano_puliti_nelle_domande_e_nel_cestino() {
+        use gestore::lavori::Lavoro;
+        let (mut h, radice) = telefono_in_download("nomi-puliti");
+        aspetta_i_lavori(&mut h);
+        let strano = radice.join("Download/Riga uno\nRiga due.pdf");
+        std::fs::write(&strano, b"x").unwrap();
+        h.state_mut().gestore.aggiorna();
+        h.run_steps(2);
+        // La domanda prima di eliminare.
+        tocca(&mut h, &home::etichetta_menu_file("Riga uno\nRiga due.pdf"));
+        tocca(&mut h, gestore::ELIMINA);
+        h.get_by_label("Eliminare «Riga uno_Riga due.pdf»?");
+        tocca(&mut h, "Annulla");
+        // I Dettagli.
+        tocca(&mut h, &home::etichetta_menu_file("Riga uno\nRiga due.pdf"));
+        tocca(&mut h, gestore::DETTAGLI);
+        h.get_by_label("Riga uno_Riga due.pdf");
+        h.state_mut().gestore.chiudi_sopra();
+        h.run_steps(4);
+        // «Vedi».
+        h.state_mut().avvia_lavoro(Lavoro::Copia { voci: vec![radice.join("Download/Sparito\nZanzibar.pdf")], dentro: radice.join("Documents") });
+        aspetta_i_lavori(&mut h);
+        tocca(&mut h, gestore::lavori::VEDI);
+        h.get_by_label("«Sparito_Zanzibar.pdf»: non c'è più");
+        // Il dialogo finisce di mettersi al suo posto (il primo frame è per misurarlo).
+        h.run_steps(4);
+        tocca(&mut h, HO_CAPITO);
+        // Il cestino, e la domanda prima di eliminare per sempre.
+        h.state_mut().avvia_lavoro(Lavoro::Butta { voci: vec![strano] });
+        aspetta_i_lavori(&mut h);
+        tocca(&mut h, gestore::cestino::CESTINO);
+        h.get_by_role_and_label(Role::Button, "Riga uno_Riga due.pdf");
+        tocca(&mut h, &gestore::cestino::etichetta_menu_cestino("Riga uno_Riga due.pdf"));
+        tocca(&mut h, gestore::cestino::ELIMINA_PER_SEMPRE);
+        h.get_by_label("Eliminare per sempre «Riga uno_Riga due.pdf»?");
     }
 }

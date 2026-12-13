@@ -91,3 +91,17 @@ pub fn rettangolo_del_testo<S>(h: &Harness<'_, S>, testo: &str) -> Option<Rect> 
         _ => None,
     })
 }
+
+/// Il contrasto fra due colori secondo le WCAG 2.x (da 1:1 a 21:1), con la luminanza relativa dei
+/// canali sRGB: la misura delle prove di leggibilità.
+pub fn contrasto(a: Color32, b: Color32) -> f64 {
+    fn luminanza(c: Color32) -> f64 {
+        let canale = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * canale(c.r()) + 0.7152 * canale(c.g()) + 0.0722 * canale(c.b())
+    }
+    let (x, y) = (luminanza(a), luminanza(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}

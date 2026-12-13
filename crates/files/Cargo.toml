@@ -15,3 +15,11 @@ zip.workspace = true
 # L'impronta dei file recenti (ritrova.rs), per ritrovarli quando un'altra app li sposta. Già nel
 # lock, portata da tascabile-prova-data.
 sha2 = "0.11.1"
+# Lo spazio libero (spazio.rs, statvfs) e le date locali negli archivi zip. Già nel lock: lo usano
+# tascabile-platform e tascabile-word.
+libc = "0.2"
+# Gli archivi dell'utente (archivi/): tar e gzip. Già nel lock e sul PC, nessun download: flate2
+# con zlib-rs è quella che usa la zip; tar finora era solo una dipendenza di build della stampa per
+# Windows. Senza le funzioni di base: niente attributi estesi (xattr).
+tar = { version = "0.4.46", default-features = false }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }

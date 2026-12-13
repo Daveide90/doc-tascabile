@@ -8,6 +8,9 @@ use wordcraft_doc::Document;
 
 use crate::package::{EMBEDDED_PARTS, EmbeddedManifest, FONT_TABLE_PART};
 
+/// Doc Tascabile: see [`embedded_fonts`].
+const TASCABILE_SENZA_CARATTERI_INCORPORATI: bool = true;
+
 /// Most font files taken from one document.
 const MAX_FONTS: usize = 64;
 
@@ -28,6 +31,15 @@ pub struct EmbeddedFont {
 /// fonts: that is up to the font database. Empty for a document read from anything but a package
 /// with a font table.
 pub fn embedded_fonts(doc: &Document) -> Vec<EmbeddedFont> {
+    // Doc Tascabile: i caratteri incorporati non si danno mai a chi impagina. Il motore li
+    // metterebbe nel suo database dei caratteri, che è uno per tutta l'app: un falso «Calibri»
+    // dentro un documento resterebbe per tutti i documenti aperti dopo (audit del 27/11, D4).
+    // L'app toglieva le parti dei caratteri prima di dare il file al motore, ma solo dagli
+    // archivi zip, e un file XML con uno zip in coda passava (revisione dell'11/12): si chiude
+    // qui, alla fonte, per ogni formato. Le parti restano nel documento, per riscriverlo com'era.
+    if TASCABILE_SENZA_CARATTERI_INCORPORATI {
+        return Vec::new();
+    }
     let Some(table) = doc.passthrough.get(FONT_TABLE_PART).and_then(|b| crate::xml::parse(b).ok()) else {
         return Vec::new();
     };

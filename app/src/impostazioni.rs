@@ -281,6 +281,19 @@ pub(crate) fn scrivi_ortografia(cartella: &Path, acceso: bool) -> std::io::Resul
     tascabile_word::salva::scrivi_atomico(&file, b"")
 }
 
+/// Il file che c'è quando si è toccato «Ho capito» nell'avviso di «Nascondi i dati personali».
+const FILE_AVVISO_PSEUDONIMI: &str = "avviso-pseudonimi-letto";
+
+/// L'avviso di «Nascondi i dati personali» è stato letto («Ho capito»): non si mostra più da solo.
+pub(crate) fn leggi_avviso_pseudonimi(cartella: &Path) -> bool {
+    cartella.join(FILE_AVVISO_PSEUDONIMI).exists()
+}
+
+/// Ricorda che l'avviso di «Nascondi i dati personali» è stato letto.
+pub(crate) fn scrivi_avviso_pseudonimi(cartella: &Path) -> std::io::Result<()> {
+    scrivi_file_della_scelta(&cartella.join(FILE_AVVISO_PSEUDONIMI), true)
+}
+
 /// Il nome com'è da tenere: la prima riga, senza spazi ai lati né caratteri di controllo.
 pub(crate) fn pulito(testo: &str) -> String {
     let riga = testo.lines().next().unwrap_or("");
@@ -316,6 +329,11 @@ pub enum Scelta {
     ImprontaFirma,
     /// L'interruttore del blocco dell'app.
     Blocco,
+    /// «Cancella i dati nascosti»: le mappe di «Nascondi i dati personali» (dopo la conferma).
+    CancellaDatiNascosti,
+    /// La pagina della privacy e quella delle donazioni, nel browser.
+    Privacy,
+    Dona,
     /// Il foglio del tema, e la scelta fatta lì.
     Tema,
     TemaScelto(SceltaTema),
@@ -323,6 +341,15 @@ pub enum Scelta {
     Lingua,
     LinguaNuova(SceltaLingua),
 }
+
+/// «Privacy» e «Dona», nelle Informazioni: due pagine che si aprono nel browser.
+pub(crate) const PRIVACY: &str = "Privacy";
+pub(crate) const SPIEGA_PRIVACY: &str = "Che cosa resta sul telefono e che cosa esce. Si apre nel browser, su github.com";
+pub(crate) const PAGINA_PRIVACY: &str = "https://github.com/Daveide90/doc-tascabile/blob/main/PRIVACY.md";
+pub(crate) const DONA: &str = "Dona";
+/// La frase sui costi sta accanto al pulsante, qui e nel README: una donazione non compra niente.
+pub(crate) const SPIEGA_DONA: &str = "Le donazioni aiutano a coprire i costi; non comprano funzioni né assistenza.";
+pub(crate) const PAGINA_DONA: &str = "https://paypal.me/DavideParisse";
 
 /// Le righe dell'elenco: (icona, nome, riga sotto, scelta).
 const DIAGNOSI: [(&str, &str, &str, Scelta); 2] = [
@@ -505,6 +532,9 @@ pub struct Impostazioni {
     pub(crate) blocco: bool,
     /// C'è una firma (o le iniziali) salvata: si mostra «Cancella firma salvata».
     pub(crate) firma_salvata: bool,
+    /// I lavori aperti di «Nascondi i dati personali»: con almeno uno si mostra «Cancella i dati
+    /// nascosti».
+    pub(crate) lavori_pseudonimi: usize,
     /// Il tema scelto, col suo foglio.
     pub(crate) tema: SceltaTema,
     pub(crate) foglio_tema: FoglioDalFondo,
@@ -531,6 +561,7 @@ impl Default for Impostazioni {
             impronta_firma: true,
             blocco: false,
             firma_salvata: false,
+            lavori_pseudonimi: 0,
             tema: SceltaTema::Telefono,
             foglio_tema: FoglioDalFondo::new(egui::Id::new("foglio_tema")),
             lingua: SceltaLingua::Telefono,
@@ -625,15 +656,21 @@ impl Impostazioni {
                     if voce.interruttore(self.rete_timestamp).mostra(ui).aperta() {
                         scelta = Some(Scelta::ReteTimestamp);
                     }
-                    let voce =
-                        Voce::new(Tipo::Cartella, IMPRONTA_FIRMA).icona(icone::SIGNATURE).sotto(SPIEGA_IMPRONTA_FIRMA).ultima(!self.firma_salvata);
+                    let ultima = !self.firma_salvata && self.lavori_pseudonimi == 0;
+                    let voce = Voce::new(Tipo::Cartella, IMPRONTA_FIRMA).icona(icone::SIGNATURE).sotto(SPIEGA_IMPRONTA_FIRMA).ultima(ultima);
                     if voce.interruttore(self.impronta_firma).mostra(ui).aperta() {
                         scelta = Some(Scelta::ImprontaFirma);
                     }
+                    let ultima = self.lavori_pseudonimi == 0;
                     if self.firma_salvata
-                        && riga(ui, icone::SIGNATURE, LE_MIE_FIRME, "Le firme e le iniziali salvate per i PDF: guardale ed eliminale", true)
+                        && riga(ui, icone::SIGNATURE, LE_MIE_FIRME, "Le firme e le iniziali salvate per i PDF: guardale ed eliminale", ultima)
                     {
                         scelta = Some(Scelta::LeMieFirme);
+                    }
+                    // Le mappe di «Nascondi i dati personali», se ce ne sono.
+                    let lavori = tascabile_touch::tf!(crate::pseudonimi::LAVORI_APERTI_N, self.lavori_pseudonimi);
+                    if self.lavori_pseudonimi > 0 && riga(ui, icone::DELETE_SWEEP, crate::pseudonimi::CANCELLA_DATI_NASCOSTI, &lavori, true) {
+                        scelta = Some(Scelta::CancellaDatiNascosti);
                     }
                 });
                 for (titolo, righe) in [("Diagnosi", &DIAGNOSI), ("Prove per chi sviluppa", &PROVE)] {
@@ -682,6 +719,15 @@ impl Impostazioni {
                         ui.add_space(4.0);
                         ui.label(RichText::new(t(crate::guida::SVILUPPO_CON_IA)).font(Carattere::Testo.font(&ctx, 14.0)).color(tema::matita()));
                     });
+                });
+                ui.add_space(10.0);
+                scheda(ui, |ui| {
+                    if riga(ui, icone::OPEN_IN_NEW, PRIVACY, SPIEGA_PRIVACY, false) {
+                        scelta = Some(Scelta::Privacy);
+                    }
+                    if riga(ui, icone::OPEN_IN_NEW, DONA, SPIEGA_DONA, true) {
+                        scelta = Some(Scelta::Dona);
+                    }
                 });
                 sezione(ui, "Caratteri, icone e librerie");
                 scheda(ui, |ui| {

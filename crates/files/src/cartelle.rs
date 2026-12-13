@@ -271,8 +271,9 @@ const SCORCIATOIE: &[(&str, &str)] = &[
 /// La cartella delle scorciatoie (il nome da mostrare) dove c'è un file che si chiama `nome`, il
 /// più recente se sono più d'uno: per dirlo quando un documento arrivato con «Apri con» non si
 /// apre più. Solo da dire, mai da aprire: lo stesso nome può essere un altro documento, il
-/// referto di un altro paziente (revisione del 3/11, M3). Lo stesso file si riconosce solo dai
-/// byte, con [`lo_stesso_file`].
+/// referto di un altro paziente (revisione del 3/11, M3). E nemmeno un file coi byte uguali è
+/// per questo «lo stesso file» da cui aprire e su cui salvare: un'altra app può averlo messo lì
+/// apposta (audit del 27/11, C3; fino alla 0.10.2 lo cercava `lo_stesso_file`).
 pub fn cartella_dell_omonimo(radice: &Path, nome: &str) -> Option<&'static str> {
     if nome.is_empty() || Path::new(nome).file_name().is_none_or(|f| f != nome) {
         return None;
@@ -284,36 +285,6 @@ pub fn cartella_dell_omonimo(radice: &Path, nome: &str) -> Option<&'static str> 
         })
         .max_by_key(|(quando, _)| *quando)
         .map(|(_, etichetta)| etichetta)
-}
-
-/// Il file del telefono che ha questi `byte`, in una delle cartelle delle scorciatoie (prima uno
-/// che si chiama `nome`, poi gli altri con la stessa misura). Un documento passato con «Apri
-/// con» da WhatsApp, Telegram o da Download è quasi sempre lì: aperto da lì resta nei recenti
-/// anche quando il permesso di «Apri con» se ne va (dopo un aggiornamento dell'app: «Non si apre
-/// più: riaprilo da WhatsApp», segnalazione del 3/11) e Salva scrive nel file vero. Solo un file
-/// con gli stessi byte, mai uno che gli somiglia. Con gli stessi byte in più cartelle, prima
-/// quelle dell'app che l'ha mandato (`da`, «WhatsApp» o «Telegram»): aperto da WhatsApp, si
-/// salvava nella copia di Download (revisione del 3/11).
-pub fn lo_stesso_file(radice: &Path, nome: &str, byte: &[u8], da: Option<&str>) -> Option<PathBuf> {
-    let mut scorciatoie: Vec<&(&str, &str)> = SCORCIATOIE.iter().collect();
-    scorciatoie.sort_by_key(|(etichetta, _)| da.is_none_or(|app| !etichetta.starts_with(app)));
-    let cartelle: Vec<PathBuf> = scorciatoie.iter().map(|(_, dove)| radice.join(dove)).filter(|c| c.is_dir()).collect();
-    let uguale = |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == byte.len() as u64) && fs::read(p).is_ok_and(|b| b == byte);
-    // Un nome con dentro una cartella non è un nome di file.
-    let semplice = !nome.is_empty() && Path::new(nome).file_name().is_some_and(|f| f == nome);
-    if semplice && let Some(p) = cartelle.iter().map(|c| c.join(nome)).find(|p| uguale(p)) {
-        return Some(p);
-    }
-    for c in &cartelle {
-        let Ok(voci) = fs::read_dir(c) else { continue };
-        for v in voci.flatten() {
-            let p = v.path();
-            if v.metadata().is_ok_and(|m| m.is_file() && m.len() == byte.len() as u64) && uguale(&p) {
-                return Some(p);
-            }
-        }
-    }
-    None
 }
 
 /// Dove vanno i documenti nuovi e le copie: «Documents/Tascabile» nella memoria condivisa del
@@ -548,26 +519,14 @@ mod test {
     }
 
     #[test]
-    fn un_file_arrivato_con_apri_con_si_ritrova_sul_telefono() {
-        let r = cartella_di_prova("lo-stesso-file");
+    fn la_cartella_di_un_file_con_lo_stesso_nome_si_dice_e_basta() {
+        let r = cartella_di_prova("omonimo");
         let ricevuti = r.join("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Documents/Private");
         fs::create_dir_all(&ricevuti).unwrap();
         fs::create_dir_all(r.join("Download")).unwrap();
         fs::write(ricevuti.join("Referto.pdf"), b"%PDF-1.7 il referto").unwrap();
-        // Lo stesso nome con un altro contenuto (un'altra versione): non è lui.
         fs::write(r.join("Download/Referto.pdf"), b"%PDF-1.7 un altro").unwrap();
-        assert_eq!(lo_stesso_file(&r, "Referto.pdf", b"%PDF-1.7 il referto", None), Some(ricevuti.join("Referto.pdf")));
-        // WhatsApp a volte lo chiama in un altro modo: si ritrova dai byte.
-        assert_eq!(lo_stesso_file(&r, "Referto (1).pdf", b"%PDF-1.7 il referto", None), Some(ricevuti.join("Referto.pdf")));
-        // Niente con quei byte; un nome che è un percorso non esce dalle cartelle.
-        assert_eq!(lo_stesso_file(&r, "Referto.pdf", b"%PDF-1.7 mai visto", None), None);
         fs::write(r.join("segreto.pdf"), b"%PDF-1.7 fuori").unwrap();
-        assert_eq!(lo_stesso_file(&r, "../../../segreto.pdf", b"%PDF-1.7 fuori", None), None);
-        // Gli stessi byte in Download e in WhatsApp: senza sapere chi l'ha mandato vince Download,
-        // ma da WhatsApp si apre la copia di WhatsApp.
-        fs::write(r.join("Download/Referto.pdf"), b"%PDF-1.7 il referto").unwrap();
-        assert_eq!(lo_stesso_file(&r, "Referto.pdf", b"%PDF-1.7 il referto", None), Some(r.join("Download/Referto.pdf")));
-        assert_eq!(lo_stesso_file(&r, "Referto.pdf", b"%PDF-1.7 il referto", Some("WhatsApp")), Some(ricevuti.join("Referto.pdf")));
         // Senza i byte, per nome: solo la cartella, da dire.
         assert!(matches!(cartella_dell_omonimo(&r, "Referto.pdf"), Some("Download" | "WhatsApp ricevuti")));
         assert_eq!(cartella_dell_omonimo(&r, "Mai visto.pdf"), None);

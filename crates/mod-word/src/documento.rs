@@ -50,6 +50,20 @@ fn errore(genere: &'static str, messaggio: impl Into<String>) -> ErroreApertura 
     ErroreApertura { genere, messaggio: messaggio.into() }
 }
 
+/// Dei byte che non sono un archivio zip, ma che il motore leggerebbe come un pacchetto Word con
+/// le sue parti, caratteri incorporati compresi: il JSON del motore (lo sceglie solo dal nome) e
+/// il Word in un solo file XML («Flat OPC», che riconosce dal contenuto con `sniff_xml`, qualunque
+/// sia il nome). Un nome di testo (`.txt`, `.md`, `.html`) lo fa leggere come testo, senza
+/// pacchetto: resta aperto. Il Word 2003 in XML non ha parti e non porta caratteri.
+fn senza_zip_coi_caratteri(nome: &str, byte: &[u8]) -> bool {
+    let estensione = nome.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match estensione.as_str() {
+        "json" => true,
+        "txt" | "text" | "md" | "markdown" | "html" | "htm" => false,
+        _ => wordcraft_docx::sniff_xml(byte) == wordcraft_docx::XmlKind::FlatOpc,
+    }
+}
+
 /// Apre dei byte; il formato lo decide l'estensione di `nome` (con controllo del contenuto).
 /// Un file vuoto diventa un documento nuovo, come in WordCraft; un errore o un panico del
 /// lettore diventano `Err`, mai un'app che si chiude. Un archivio zip (docx, odt) passa prima dal
@@ -68,8 +82,18 @@ pub fn apri_byte(nome: &str, byte: &[u8]) -> Result<Session, ErroreApertura> {
     // che non si apre come zip è un altro formato (doc, rtf, testo) e lo giudica il motore; se
     // sembrava uno zip, è rovinato.
     let no = |e: pacchetto::ErroreZip| errore(e.genere(), pacchetto::messaggio(e));
+    let non_gestito =
+        || errore("formato non gestito", "Questo formato di Word (un solo file XML, o JSON) non si apre in questa versione: salvalo come .docx.");
     match pacchetto::controlla(&byte) {
         Ok(()) => {
+            // Revisione dell'11/12: il controllo trova uno zip anche con qualcosa davanti, ma il
+            // motore guarda come COMINCIA il file. Un Word in un solo file XML con uno zip in coda
+            // passava di qui, senza il controllo di D4, e il motore lo leggeva come XML coi suoi
+            // caratteri. Un file che non comincia come uno zip si guarda come quelli che zip non
+            // sono.
+            if !byte.starts_with(b"PK\x03\x04") && senza_zip_coi_caratteri(nome, &byte) {
+                return Err(non_gestito());
+            }
             let pulito = match pacchetto::senza_font_incorporati(&byte).map_err(no)? {
                 std::borrow::Cow::Owned(v) => Some(v),
                 std::borrow::Cow::Borrowed(_) => None,
@@ -78,7 +102,15 @@ pub fn apri_byte(nome: &str, byte: &[u8]) -> Result<Session, ErroreApertura> {
                 byte = std::borrow::Cow::Owned(v);
             }
         }
-        Err(pacchetto::ErroreZip::NonValido) if !pacchetto::sembra_zip(&byte) => {}
+        Err(pacchetto::ErroreZip::NonValido) if !pacchetto::sembra_zip(&byte) => {
+            // Audit del 27/11, D4: i caratteri incorporati si tolgono solo dagli archivi zip. Un
+            // Word che non è uno zip e che il motore leggerebbe come pacchetto (un solo file XML,
+            // «Flat OPC») o come il suo JSON porta le stesse parti, e da lì il motore i caratteri
+            // li caricherebbe per tutta l'app: non si apre.
+            if senza_zip_coi_caratteri(nome, &byte) {
+                return Err(non_gestito());
+            }
+        }
         Err(e) => return Err(no(e)),
     }
     // Il lettore dei Word è ricorsivo, fino a 256 livelli di elementi annidati: lettura e prima
@@ -435,6 +467,73 @@ mod test {
         assert_eq!(file_del_font, font);
         assert_eq!(crate::prova::testi(&apri_byte("x.docx", &byte).unwrap()), ["!Dose 10 mg"]);
         assert!(!db.has_family("Calibri"));
+    }
+
+    /// Audit del 27/11, D4: un Word che non è un archivio zip (un solo file XML, «Flat OPC», o il
+    /// JSON del motore) non si apre. Il controllo che toglie i caratteri incorporati vale solo per
+    /// gli zip: da questi due formati il motore li caricava, e il suo database dei caratteri è uno
+    /// per tutta l'app, così un falso «Calibri» restava per tutti i documenti aperti dopo. Dalla
+    /// Home questi file non si aprivano già; da «Apri con» sì.
+    #[test]
+    fn audit_d4_un_word_in_xml_o_in_json_non_si_apre() {
+        let db = wordcraft_fonts::FontDb::global();
+        if db.has_family("Calibri") {
+            eprintln!("questo sistema ha già un Calibri: la prova non dice niente");
+            return;
+        }
+        // Lo stesso documento ostile della prova qui sopra, aperto senza i suoi caratteri e
+        // riscritto dal motore nei due formati che non sono zip (le parti dei caratteri ci sono).
+        let s = apri_byte("ostile.docx", &docx_che_incorpora(&falso_calibri())).unwrap();
+        let piatto = wordcraft_engine::io::save_bytes("ostile.xml", &s.doc).unwrap();
+        let json = wordcraft_engine::io::save_bytes("ostile.json", &s.doc).unwrap();
+        assert_eq!(wordcraft_docx::sniff_xml(&piatto), wordcraft_docx::XmlKind::FlatOpc);
+        assert!(String::from_utf8_lossy(&piatto).contains("fonts/font1"), "il file XML non porta il carattere: la prova non dice niente");
+        assert!(String::from_utf8_lossy(&json).contains("fonts/font1"), "il JSON non porta il carattere: la prova non dice niente");
+        // Comunque si chiami: il motore guarda il contenuto.
+        for (nome, byte) in [("ostile.xml", &piatto), ("ostile.docx", &piatto), ("ostile.doc", &piatto), ("ostile", &piatto), ("ostile.json", &json)]
+        {
+            let esito = apri_byte(nome, byte);
+            assert_eq!(esito.as_ref().err().map(|e| e.genere), Some("formato non gestito"), "{nome}");
+            assert!(!db.has_family("Calibri"), "{nome}: il Calibri del documento è entrato nel processo");
+        }
+        // Come testo si legge: lì il motore non cerca caratteri.
+        assert!(apri_byte("ostile.txt", &piatto).is_ok());
+        assert!(!db.has_family("Calibri"));
+    }
+
+    /// Revisione dell'11/12: il controllo di D4 si aggirava attaccando uno zip qualunque in coda
+    /// al file XML. Il controllo degli archivi trovava lo zip e dava il via, il ramo di D4 non
+    /// veniva visitato, e il motore leggeva il file come XML (guarda il contenuto, e si ferma alla
+    /// fine dell'XML) caricando i caratteri per tutta l'app. Ora un file che non comincia come
+    /// uno zip passa dallo stesso controllo anche se uno zip in coda c'è; e, alla fonte, il
+    /// lettore dei Word non dà più a nessuno i caratteri incorporati.
+    #[test]
+    fn audit_d4_un_word_in_xml_con_uno_zip_in_coda_non_si_apre() {
+        let db = wordcraft_fonts::FontDb::global();
+        if db.has_family("Calibri") {
+            eprintln!("questo sistema ha già un Calibri: la prova non dice niente");
+            return;
+        }
+        let s = apri_byte("ostile.docx", &docx_che_incorpora(&falso_calibri())).unwrap();
+        // Alla fonte: il documento ha le sue parti dei caratteri (servono a riscriverlo com'era),
+        // ma il lettore non le dà a chi impagina.
+        assert!(s.doc.passthrough.keys().any(|parte| parte.contains("fonts/font1")), "il documento non porta il carattere: la prova non dice niente");
+        assert!(wordcraft_docx::embedded_fonts(&s.doc).is_empty(), "il lettore dà ancora i caratteri incorporati");
+        let piatto = wordcraft_engine::io::save_bytes("ostile.xml", &s.doc).unwrap();
+        let coda = {
+            use std::io::Write;
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            z.start_file("a.txt", zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(b"niente").unwrap();
+            z.finish().unwrap().into_inner()
+        };
+        let con_la_coda = [piatto.as_slice(), coda.as_slice()].concat();
+        assert!(pacchetto::controlla(&con_la_coda).is_ok(), "il controllo degli archivi non trova lo zip in coda: la prova non dice niente");
+        for nome in ["ostile.docx", "ostile.xml", "ostile.doc", "ostile"] {
+            let esito = apri_byte(nome, &con_la_coda);
+            assert_eq!(esito.as_ref().err().map(|e| e.genere), Some("formato non gestito"), "{nome}");
+            assert!(!db.has_family("Calibri"), "{nome}: il Calibri del documento è entrato nel processo");
+        }
     }
 
     /// Revisione del 31/10, punto 2: il lettore dei Word è ricorsivo, e un documento annidato a 250

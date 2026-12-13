@@ -150,6 +150,24 @@ impl crate::Pdf {
             .collect();
         riconosciuta.then_some(pagine)
     }
+
+    /// Il testo di ogni pagina, per «Nascondi i dati personali» dell'app: tutti i blocchi di testo
+    /// della pagina, uno per riga, nell'ordine del motore. Anche quelli dello strato invisibile
+    /// dell'OCR, insieme a quelli che si vedono (revisione dello schermo del 12/12, B7: prima, con
+    /// un solo blocco invisibile nella pagina, il testo che si vede spariva senza dirlo). Niente
+    /// esce di nascosto: tutto questo testo si rilegge nel passo «Controlla». Una pagina senza
+    /// testo (una scansione non riconosciuta) dà una stringa vuota. I valori dei campi dei moduli
+    /// e le note non ci sono: stanno nelle annotazioni, non nel testo della pagina.
+    pub fn testo_delle_pagine(&self) -> Vec<String> {
+        let d = self.documento();
+        (0..self.pagine())
+            .map(|pagina| {
+                let blocchi = d.text_blocks(pagina);
+                let righe: Vec<&str> = blocchi.iter().map(|b| b.text.trim()).filter(|t| !t.is_empty()).collect();
+                righe.join("\n")
+            })
+            .collect()
+    }
 }
 
 /// Quello che serve per riconoscere le pagine di un documento, staccato dal thread del motore.
@@ -364,6 +382,38 @@ pub(crate) mod test {
         // Un PDF fatto al computer, o una scansione non riconosciuta: va il .docx del motore.
         assert!(crate::Pdf::apri(pagina_italiana(), None).expect("aperto").testo_riconosciuto().is_none());
         assert!(crate::Pdf::apri(scansione_italiana(), None).expect("aperto").testo_riconosciuto().is_none());
+    }
+
+    #[test]
+    fn il_testo_delle_pagine_viene_dal_testo_o_dallo_strato_dell_ocr() {
+        // Un PDF fatto al computer: il testo che si vede.
+        let pagine = crate::Pdf::apri(pagina_italiana(), None).expect("aperto").testo_delle_pagine();
+        assert_eq!(pagine.len(), 1);
+        for riga in crate::prova::RIGHE {
+            assert!(pagine[0].contains(riga), "manca «{riga}» in {:?}", pagine[0]);
+        }
+        // Una scansione riconosciuta: lo strato invisibile dell'OCR.
+        let pagine = crate::Pdf::apri(crate::prova::scansione_riconosciuta(), None).expect("aperto").testo_delle_pagine();
+        for riga in crate::prova::RIGHE {
+            assert!(pagine[0].contains(riga), "manca «{riga}» in {:?}", pagine[0]);
+        }
+        // Una scansione non riconosciuta e una pagina bianca: niente.
+        let pagine = crate::Pdf::apri(scansione_italiana(), None).expect("aperto").testo_delle_pagine();
+        assert_eq!(pagine, [""]);
+        let bianche = crate::prova::pdf(&[crate::prova::Pagina::bianca(595.0, 842.0); 2]);
+        assert_eq!(crate::Pdf::apri(bianche, None).expect("aperto").testo_delle_pagine(), ["", ""]);
+    }
+
+    /// Revisione dello schermo del 12/12, B7: in una pagina con uno strato invisibile (il testo di
+    /// un timbro passato all'OCR, una pagina mista) il testo che si vede non si perde.
+    #[test]
+    fn una_pagina_col_testo_visibile_e_uno_strato_invisibile_tiene_tutti_e_due() {
+        let contenuto = "BT /F1 12 Tf 72 700 Td (Diagnosi: polmonite basale destra) Tj ET \
+                         BT 3 Tr /F1 12 Tf 72 600 Td (timbro del reparto) Tj ET";
+        let pdf = crate::prova::pdf(&[crate::prova::Pagina { larghezza: 595.0, altezza: 842.0, rotazione: 0, contenuto }]);
+        let pagine = crate::Pdf::apri(pdf, None).expect("aperto").testo_delle_pagine();
+        assert!(pagine[0].contains("polmonite"), "il testo che si vede è sparito: {:?}", pagine[0]);
+        assert!(pagine[0].contains("timbro"), "il testo dello strato invisibile è sparito: {:?}", pagine[0]);
     }
 
     #[test]

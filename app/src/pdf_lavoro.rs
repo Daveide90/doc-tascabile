@@ -21,6 +21,7 @@ use tascabile_touch::tema::{self, Carattere};
 use tascabile_touch::{Dialogo, GrigliaStrumenti, Peso, RispostaDialogo, Tono, etichetta_sezione, icone};
 use tascabile_word::salva::{self, Come, ErroreSalva, Salvato};
 
+use crate::blocco::Uscita;
 use crate::schermo_pdf::{ANNULLA, PdfAperto};
 use crate::{Da, Errore, NON_CONDIVISO, NON_SALVATO, NON_STAMPATO, TascabileApp, adesso, home, scrivi_esito};
 
@@ -394,6 +395,67 @@ pub(crate) struct ScrittoPdf {
     /// L'impronta dei byte scritti per i recenti (SHA-256): con lei il file si ritrova se
     /// un'altra app lo sposta dopo il salvataggio (revisione del 10/11).
     impronta_file: Option<tascabile_files::ImprontaFile>,
+    /// Il file in `condivisi/` di una condivisione o di una stampa, finché nessuno lo manda fuori.
+    preparato: Option<Preparato>,
+    /// Subito prima di scrivere il file non era più quello aperto (un'altra app l'ha cambiato
+    /// mentre il motore preparava i byte): si è salvata una copia.
+    cambiato_da_fuori: bool,
+}
+
+/// Un file appena scritto in `condivisi/` che aspetta di uscire (foglio di condivisione, stampa).
+/// Chi lo manda fuori lo prende (`preso`); se nessuno lo prende, quando questo sparisce il file si
+/// toglie con la sua sottocartella. Succede quando il PDF si chiude prima che arrivi la risposta
+/// del motore: la risposta si perde, e il file restava nella cache fino alla condivisione dopo o
+/// alla pulizia dell'avvio (controllo di Neon del 9/12 sulla 0.10.2).
+pub(crate) struct Preparato {
+    cache: PathBuf,
+    percorso: PathBuf,
+    preso: bool,
+}
+
+impl Preparato {
+    /// Il file esce: da qui in poi lo toglie chi lo riceve (la stampa a fine lavoro) o la pulizia.
+    fn preso(mut self) {
+        self.preso = true;
+    }
+}
+
+impl Drop for Preparato {
+    fn drop(&mut self) {
+        if !self.preso {
+            tascabile_platform::togli_il_condiviso(&self.cache, &self.percorso);
+            diagnosi("pdf: file preparato per uscire e mai usato, tolto");
+        }
+    }
+}
+
+/// Chi scrive i byte di una scrittura del PDF, sul thread del motore, e dice com'è andata.
+fn scrittura_del_pdf(azione: AzioneSalva, destino: Destino) -> Scrittura<ScrittoPdf> {
+    Box::new(move |byte: &Arc<Vec<u8>>| {
+        let cache = match &destino {
+            Destino::Condivisi { cache, .. } => Some(cache.clone()),
+            Destino::File { .. } | Destino::Copia { .. } => None,
+        };
+        // Subito prima di scrivere sopra il file: è ancora quello aperto? Mentre il motore
+        // preparava i byte un'altra app può averlo cambiato; allora si salva una copia.
+        let (destino, cambiato_da_fuori) = match destino {
+            Destino::File { percorso, radice, base, attesa: Some(attesa) }
+                if tascabile_files::ImprontaFile::del_file(&percorso).is_ok_and(|adesso| adesso != attesa) =>
+            {
+                (Destino::Copia { radice, base }, true)
+            }
+            destino => (destino, false),
+        };
+        let esito = scrivi_pdf(destino, byte);
+        let preparato = match (&esito, cache) {
+            (Ok(r), Some(cache)) => Some(Preparato { cache, percorso: r.percorso.clone(), preso: false }),
+            _ => None,
+        };
+        let salvato = esito.is_ok() && !azione.fuori_dal_documento();
+        let impronta = salvato.then(|| impronta(byte));
+        let impronta_file = salvato.then(|| tascabile_files::ImprontaFile::di(byte));
+        ScrittoPdf { azione, esito, impronta, impronta_file, preparato, cambiato_da_fuori }
+    })
 }
 
 impl Scritto for ScrittoPdf {
@@ -406,7 +468,9 @@ impl Scritto for ScrittoPdf {
 enum Destino {
     /// Sul file aperto, sostituito tutto o niente; se il telefono non lo lascia scrivere, una
     /// copia in Documents/Tascabile.
-    File { percorso: PathBuf, radice: PathBuf, base: String },
+    /// `attesa`: l'impronta che il file deve avere ancora subito prima di scriverci sopra (quella
+    /// del suo recente); se è un'altra, un'altra app l'ha cambiato e si salva una copia.
+    File { percorso: PathBuf, radice: PathBuf, base: String, attesa: Option<tascabile_files::ImprontaFile> },
     /// Un file nuovo in Documents/Tascabile, che non sostituisce niente.
     Copia { radice: PathBuf, base: String },
     /// In `condivisi/` della cache, per il foglio di condivisione.
@@ -427,7 +491,7 @@ fn copia_in_documenti(radice: &std::path::Path, base: &str, byte: &[u8]) -> Resu
 
 fn scrivi_pdf(destino: Destino, byte: &[u8]) -> Result<Salvato, ErroreSalva> {
     match destino {
-        Destino::File { percorso, radice, base } => match salva::scrivi_atomico(&percorso, byte) {
+        Destino::File { percorso, radice, base, attesa: _ } => match salva::scrivi_atomico(&percorso, byte) {
             Ok(()) => Ok(Salvato { percorso, byte: byte.len() as u64, tipo: "pdf".into(), come: Come::SulFile }),
             Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
                 copia_in_documenti(&radice, &base, byte)
@@ -726,7 +790,18 @@ impl TascabileApp {
         }
         let radice = self.piattaforma.radice_archivio();
         let cache = self.piattaforma.cartella_cache();
+        // Audit del 27/11, C3: prima di scrivere sopra il file si guarda che sia ancora quello
+        // aperto. Se un'altra app l'ha cambiato non si sovrascrive: si salva una copia.
+        let sul_file = if azione == AzioneSalva::Salva { self.pdf.as_ref().and_then(salva_sul_file) } else { None };
+        let cambiato = sul_file.as_ref().is_some_and(|percorso| self.file_cambiato_da_fuori(percorso));
+        // L'impronta che il file deve avere ancora quando il motore, più tardi, ci scrive sopra.
+        let attesa = sul_file.as_ref().and_then(|percorso| self.impronta_del_recente(percorso));
         let Some(p) = self.pdf.as_mut() else { return };
+        if cambiato {
+            diagnosi("pdf: il file è cambiato fuori dall'app, si salva una copia");
+            p.su_copia = true;
+            p.cambiato_da_fuori = true;
+        }
         if p.motore.scrive() {
             if dopo.is_some() {
                 p.dopo_il_salvataggio = dopo;
@@ -740,7 +815,7 @@ impl TascabileApp {
         let base = base_del_nome(&p.nome);
         let destino = match azione {
             AzioneSalva::Salva => match salva_sul_file(p) {
-                Some(percorso) => Destino::File { percorso, radice, base },
+                Some(percorso) => Destino::File { percorso, radice, base, attesa },
                 None => Destino::Copia { radice, base },
             },
             AzioneSalva::SalvaCopia => Destino::Copia { radice, base },
@@ -754,13 +829,7 @@ impl TascabileApp {
                 Destino::Copia { radice, base: tascabile_touch::tf!("{} - ritaglio {}", base, foglio) }
             }
         };
-        let scrittura: Scrittura<ScrittoPdf> = Box::new(move |byte: &Arc<Vec<u8>>| {
-            let esito = scrivi_pdf(destino, byte);
-            let salvato = esito.is_ok() && !azione.fuori_dal_documento();
-            let impronta = salvato.then(|| impronta(byte));
-            let impronta_file = salvato.then(|| tascabile_files::ImprontaFile::di(byte));
-            ScrittoPdf { azione, esito, impronta, impronta_file }
-        });
+        let scrittura = scrittura_del_pdf(azione, destino);
         let mandato = match (azione, lavoro) {
             (AzioneSalva::Definitiva, _) => p.motore.appiattita(scrittura),
             (AzioneSalva::Stampa | AzioneSalva::Ritaglio, Some(lavoro)) => p.motore.stampa(lavoro, scrittura),
@@ -949,15 +1018,19 @@ impl TascabileApp {
                 return;
             }
         };
+        // Da qui il file preparato in `condivisi/` è di chi lo manda fuori (che lo toglie se non parte).
+        if let Some(preparato) = s.preparato {
+            preparato.preso();
+        }
         if s.azione == AzioneSalva::Condividi {
-            self.piattaforma.condividi_file(&r.percorso, "application/pdf", "Condividi il PDF");
+            self.manda_fuori(Uscita::Condividi { percorso: r.percorso, mime: "application/pdf".to_owned(), titolo: "Condividi il PDF" });
             return;
         }
         if s.azione == AzioneSalva::Stampa {
             // Il nome del lavoro nella coda di stampa del telefono: quello del documento.
             let nome = self.pdf.as_ref().map(|p| home::nome_da_mostrare(&p.nome, Tipo::Pdf).to_string()).unwrap_or_default();
             diagnosi(format!("pdf: pronto per la stampa in {ms} ms, {byte} byte"));
-            self.piattaforma.stampa(&r.percorso, &nome);
+            self.manda_fuori(Uscita::Stampa { percorso: r.percorso, nome });
             return;
         }
         if s.azione == AzioneSalva::Ritaglio {
@@ -989,6 +1062,10 @@ impl TascabileApp {
             }
         }
         let file = r.percorso.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if s.cambiato_da_fuori {
+            diagnosi("pdf: il file è cambiato fuori dall'app mentre si salvava, salvata una copia");
+        }
+        let cambiato_da_fuori = std::mem::take(&mut p.cambiato_da_fuori) || s.cambiato_da_fuori;
         if r.come == Come::Copia {
             // La copia diventa il documento: Salva dopo scrive su di lei.
             let prima = p.chiave.take();
@@ -1020,6 +1097,9 @@ impl TascabileApp {
             (_, Come::SulFile) => self.avviso_breve.avvisa("Salvato"),
             (AzioneSalva::SalvaCopia, _) => {
                 self.avvisa_col_condividi(tascabile_touch::tf!("Copia salvata in Documents/Tascabile: {}", file), &r.percorso)
+            }
+            _ if cambiato_da_fuori => {
+                self.avvisa_col_condividi(tascabile_touch::tf!("{}: {}", tascabile_touch::t(crate::CAMBIATO_DA_FUORI), file), &r.percorso)
             }
             _ => self.avvisa_col_condividi(tascabile_touch::tf!("Salvato in Documents/Tascabile: {}", file), &r.percorso),
         }
@@ -1061,6 +1141,69 @@ fn messaggio_della_modifica(genere: GenereModifica, errore: &str) -> &'static st
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// Controllo di Neon del 9/12 sulla 0.10.2 (file orfani): il PDF preparato per la stampa o per
+    /// la condivisione, se il documento si chiude prima che la risposta del motore arrivi, non
+    /// resta nella cache. Chi lo manda fuori lo prende, e allora resta; un salvataggio vero non si
+    /// tocca mai.
+    #[test]
+    fn un_pdf_preparato_per_uscire_che_nessuno_prende_si_toglie() {
+        let dir = crate::prova::cartella_di_prova("pdf-preparato-e-mai-uscito");
+        let cache = dir.join("cache");
+        let byte = Arc::new(b"%PDF-1.7 prova".to_vec());
+        let in_condivisi = |nome: &str| Destino::Condivisi { cache: cache.clone(), nome: nome.to_owned() };
+        // La stampa è pronta, ma il PDF si è chiuso: la risposta sparisce senza che nessuno la legga.
+        let scritto = scrittura_del_pdf(AzioneSalva::Stampa, in_condivisi("Referto Zanzibar.pdf"))(&byte);
+        let file = scritto.esito.as_ref().unwrap().percorso.clone();
+        assert!(file.starts_with(cache.join("condivisi")) && file.exists());
+        drop(scritto);
+        assert!(!file.exists(), "il PDF della stampa è rimasto nella cache");
+        assert!(!file.parent().unwrap().exists(), "è rimasta la sua sottocartella");
+        // Presa da chi la manda fuori: il file resta, serve a chi lo riceve.
+        let mut scritto = scrittura_del_pdf(AzioneSalva::Condividi, in_condivisi("Referto Zanzibar.pdf"))(&byte);
+        let file = scritto.esito.as_ref().unwrap().percorso.clone();
+        scritto.preparato.take().expect("una condivisione ha il suo file preparato").preso();
+        drop(scritto);
+        assert!(file.exists(), "tolto un file che stava uscendo");
+        // Un salvataggio in Documents/Tascabile non è un file preparato: resta sempre.
+        let scritto =
+            scrittura_del_pdf(AzioneSalva::SalvaCopia, Destino::Copia { radice: dir.join("radice"), base: "Referto Zanzibar".into() })(&byte);
+        let file = scritto.esito.as_ref().unwrap().percorso.clone();
+        assert!(scritto.preparato.is_none());
+        drop(scritto);
+        assert!(file.exists(), "tolto un documento salvato");
+    }
+
+    /// Revisione dell'11/12 (C3): che il file fosse ancora quello aperto si guardava solo quando
+    /// si chiedeva «Salva». Poi il motore prepara i byte, e per un PDF grande passano dei secondi:
+    /// la versione che un collega salvava in quel momento (un file tenuto in sincronia) veniva
+    /// sovrascritta. Ora si riguarda sul thread del motore, subito prima di scrivere.
+    #[test]
+    fn un_file_cambiato_mentre_il_motore_prepara_i_byte_non_si_sovrascrive() {
+        let dir = crate::prova::cartella_di_prova("pdf-cambiato-mentre-si-salva");
+        let file = dir.join("radice/Download/Referto Zanzibar.pdf");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"versione aperta").unwrap();
+        let attesa = tascabile_files::ImprontaFile::di(b"versione aperta");
+        let sul_file =
+            || Destino::File { percorso: file.clone(), radice: dir.join("radice"), base: "Referto Zanzibar".into(), attesa: Some(attesa.clone()) };
+        let byte = Arc::new(b"%PDF la nostra versione".to_vec());
+        // Il collega salva la sua mentre il motore lavora.
+        std::fs::write(&file, b"versione del collega").unwrap();
+        let scritto = scrittura_del_pdf(AzioneSalva::Salva, sul_file())(&byte);
+        assert!(scritto.cambiato_da_fuori, "non si è accorto che il file era cambiato");
+        let salvato = scritto.esito.as_ref().unwrap();
+        assert_eq!(salvato.come, Come::Copia);
+        assert_eq!(std::fs::read(&file).unwrap(), b"versione del collega", "la versione del collega è stata sovrascritta");
+        assert_eq!(std::fs::read(&salvato.percorso).unwrap(), **byte);
+        assert!(salvato.percorso.starts_with(dir.join("radice/Documents/Tascabile")));
+        // Se il file è ancora quello aperto si scrive lì, come sempre.
+        std::fs::write(&file, b"versione aperta").unwrap();
+        let scritto = scrittura_del_pdf(AzioneSalva::Salva, sul_file())(&byte);
+        assert!(!scritto.cambiato_da_fuori);
+        assert_eq!(scritto.esito.as_ref().unwrap().come, Come::SulFile);
+        assert_eq!(std::fs::read(&file).unwrap(), **byte);
+    }
 
     #[test]
     fn i_nomi_delle_copie_e_della_condivisione() {

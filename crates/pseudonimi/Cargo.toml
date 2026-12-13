@@ -1,0 +1,13 @@
+[package]
+name = "tascabile-pseudonimi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# La mappa dei segnaposto, in JSON.
+serde.workspace = true
+serde_json.workspace = true
+# La parola sotto il dito in «tocca» (confini delle parole di Unicode, UAX #29).
+unicode-segmentation.workspace = true

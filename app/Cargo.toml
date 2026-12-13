@@ -25,6 +25,8 @@ tascabile-foglio = { path = "../crates/mod-foglio" }
 tascabile-files = { path = "../crates/files" }
 # «Timestamp con blockchain»: la prova pubblica della data di un file (OpenTimestamps).
 tascabile-prova-data = { path = "../crates/prova-data" }
+# «Nascondi i dati personali»: i segnaposto al posto dei dati, la mappa e il ritorno dei valori.
+tascabile-pseudonimi = { path = "../crates/pseudonimi" }
 # Il numero a caso della prova, che nasconde l'impronta ai server: già nel lock e nell'app (WordCraft).
 getrandom = "0.3.4"
 # Il foglio «Aa» che sale dal fondo.

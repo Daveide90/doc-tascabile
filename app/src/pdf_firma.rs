@@ -710,6 +710,7 @@ impl TascabileApp {
         } else {
             Vec::new()
         };
+        let in_chiaro = self.firme_in_chiaro();
         let scelta = self
             .fogli_pdf
             .firma
@@ -717,7 +718,8 @@ impl TascabileApp {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut scelta = None;
                 for (i, (f, t, detto)) in salvate.iter().enumerate() {
-                    if riga(ui, icone::SIGNATURE, detto, Some((f, t.as_ref())), false).clicked() {
+                    // Senza l'impronta la riga c'è, il disegno della firma no (audit del 27/11, A4).
+                    if riga(ui, icone::SIGNATURE, detto, in_chiaro.then_some((f, t.as_ref())), false).clicked() {
                         scelta = Some(Scelta::Metti(i));
                     }
                 }
@@ -746,7 +748,7 @@ impl TascabileApp {
             }
             Some(Scelta::LeMieFirme) => {
                 self.fogli_pdf.firma.chiudi();
-                self.apri_le_mie_firme();
+                self.apri_le_mie_firme_con_l_impronta();
             }
             Some(Scelta::Dito(iniziali)) => {
                 self.fogli_pdf.firma.chiudi();

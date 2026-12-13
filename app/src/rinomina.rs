@@ -6,6 +6,9 @@
 //! arrivato con «Apri con» appartiene all'app che l'ha mandato: non si rinomina, se ne salva una
 //! copia.
 //!
+//! Lo stesso foglio serve a «Nuova cartella» della sezione «File» (piano del gestore dei file,
+//! compito 14): il campo vuoto, «Crea», e la cartella nasce dentro quella aperta.
+//!
 //! Nella diagnosi com'è andata, mai il nome.
 
 use std::path::{Path, PathBuf};
@@ -34,19 +37,33 @@ pub(crate) const DA_ALTRA_APP: &str =
 pub(crate) const NOME_PRESO: &str = "C'è già un file con questo nome in questa cartella.";
 pub(crate) const NOME_VUOTO: &str = "Scrivi il nome nuovo.";
 const NON_RINOMINATO: &str = "Non rinominato";
+/// «Nuova cartella»: il testo del campo vuoto, la spiegazione, il pulsante, gli avvisi.
+pub(crate) const NOME_CARTELLA: &str = "Nome della cartella";
+const SPIEGA_CARTELLA: &str = "La cartella nuova nasce dentro quella aperta.";
+pub(crate) const CREA: &str = "Crea";
+pub(crate) const CARTELLA_PRESA: &str = "C'è già una cartella o un file con questo nome qui.";
+const CARTELLA_NON_CREATA: &str = "Cartella non creata";
+
+/// Che cosa fa il foglio: rinomina un file (o una cartella) o ne crea una nuova.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Scopo {
+    Rinomina(PathBuf),
+    /// La cartella nuova, dentro questa.
+    NuovaCartella(PathBuf),
+}
 
 /// Il foglio del rinomina: il campo col nome e il file da rinominare.
 pub(crate) struct StatoRinomina {
     pub(crate) foglio: FoglioDalFondo,
     pub(crate) campo: CampoTesto,
-    percorso: Option<PathBuf>,
+    scopo: Option<Scopo>,
     /// Il foglio è stato aperto: chiuso toccando fuori o con Indietro, il campo lascia la tastiera.
     aperto: bool,
 }
 
 impl Default for StatoRinomina {
     fn default() -> Self {
-        StatoRinomina { foglio: FoglioDalFondo::new(egui::Id::new("foglio_rinomina")), campo: CampoTesto::new(), percorso: None, aperto: false }
+        StatoRinomina { foglio: FoglioDalFondo::new(egui::Id::new("foglio_rinomina")), campo: CampoTesto::new(), scopo: None, aperto: false }
     }
 }
 
@@ -73,11 +90,55 @@ impl TascabileApp {
         let percorso = PathBuf::from(chiave);
         let base = Path::new(nome).file_stem().or_else(|| percorso.file_stem()).map(|b| b.to_string_lossy().into_owned()).unwrap_or_default();
         self.rinomina.campo = CampoTesto::new().con_testo(&base);
-        self.rinomina.percorso = Some(percorso);
+        self.rinomina.scopo = Some(Scopo::Rinomina(percorso));
         self.rinomina.foglio.apri();
         self.rinomina.aperto = true;
         diagnosi("rinomina: foglio aperto");
         self.fuoco_al_campo_rinomina();
+    }
+
+    /// «Nuova cartella» nella sezione «File»: il foglio col campo vuoto, che prende la tastiera.
+    pub(crate) fn apri_nuova_cartella(&mut self, dentro: &Path) {
+        self.rinomina.campo = CampoTesto::new();
+        self.rinomina.scopo = Some(Scopo::NuovaCartella(dentro.to_path_buf()));
+        self.rinomina.foglio.apri();
+        self.rinomina.aperto = true;
+        diagnosi("nuova cartella: foglio aperto");
+        self.fuoco_al_campo_rinomina();
+    }
+
+    /// «Crea» (o Invio) nel foglio di «Nuova cartella»: la cartella nasce, la sezione si rilegge.
+    /// Un nome vuoto o già preso lo dice e il foglio resta aperto.
+    fn conferma_nuova_cartella(&mut self, dentro: &Path) {
+        let nome = self.rinomina.campo.testo().to_string();
+        match tascabile_files::nuova_cartella(dentro, &nome) {
+            Ok(nuova) => {
+                diagnosi("nuova cartella: fatta");
+                // Android sa della cartella nuova, come dopo gli altri lavori (regola 4; revisione
+                // del 12/12, D7).
+                self.piattaforma.segnala_ad_android(std::slice::from_ref(&nuova));
+                self.chiudi_rinomina();
+                self.gestore.rinominato();
+                let nome = nuova.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.avviso_breve.avvisa(tascabile_touch::tf!("Cartella creata: {}", nome));
+            }
+            Err(ErroreRinomina::Vuoto | ErroreRinomina::Uguale) => {
+                diagnosi("nuova cartella: nome vuoto");
+                self.avviso_breve.avvisa(NOME_VUOTO);
+            }
+            Err(ErroreRinomina::Esiste) => {
+                diagnosi("nuova cartella: nome già preso");
+                self.avviso_breve.avvisa(CARTELLA_PRESA);
+            }
+            Err(ErroreRinomina::Disco(k)) => {
+                diagnosi(format!("nuova cartella: non fatta ({k:?})"));
+                self.chiudi_rinomina();
+                self.errore = Some(Errore {
+                    titolo: CARTELLA_NON_CREATA,
+                    testo: t("Non riesco a creare la cartella: forse qui non si può scrivere.").to_string(),
+                });
+            }
+        }
     }
 
     /// «Rinomina» dal menu dell'Editor: il file del documento aperto. Un documento nuovo, mai
@@ -115,12 +176,27 @@ impl TascabileApp {
     /// «Fatto» o Invio: il file prende il nome nuovo. Un nome vuoto o già preso lo dice e il
     /// foglio resta aperto, per correggerlo.
     pub(crate) fn conferma_rinomina(&mut self) {
-        let Some(vecchio) = self.rinomina.percorso.clone() else { return };
+        let vecchio = match self.rinomina.scopo.clone() {
+            Some(Scopo::Rinomina(vecchio)) => vecchio,
+            Some(Scopo::NuovaCartella(dentro)) => return self.conferma_nuova_cartella(&dentro),
+            None => return,
+        };
+        // La cartella dell'app, o una sopra: dentro c'è il cestino, che rinominata resterebbe
+        // orfano (revisione del 12/12, A1). Il menu non lo offre; qui il controllo vale per tutti.
+        let protette = crate::gestore::lavori::cartelle_protette(&self.piattaforma.radice_archivio());
+        if vecchio.is_dir() && tascabile_files::tocca_una_protetta(&vecchio, &protette) {
+            diagnosi("rinomina: cartella col cestino, non si rinomina");
+            self.chiudi_rinomina();
+            self.errore = Some(Errore { titolo: NON_RINOMINATO, testo: t(crate::gestore::lavori::QUI_C_E_IL_CESTINO).to_string() });
+            return;
+        }
         let nome = self.rinomina.campo.testo().to_string();
         match tascabile_files::rinomina(&vecchio, &nome) {
             Ok(nuovo) => {
                 diagnosi("rinomina: fatto");
                 let timestamp = self.dopo_rinomina(&vecchio, &nuovo);
+                // Android sa del nome vecchio e del nuovo (regola 4; revisione del 12/12, D7).
+                self.piattaforma.segnala_ad_android(&[vecchio.clone(), nuovo.clone()]);
                 self.chiudi_rinomina();
                 let nome = nuovo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.avviso_breve.avvisa(match timestamp {
@@ -154,9 +230,11 @@ impl TascabileApp {
 
     /// Dopo il rinomina: il timestamp del file, che lo segue col nome nuovo, poi il recente e la
     /// cartella aperta (che rilegge i file, col `.ots` già al suo posto), e il documento aperto
-    /// se è lui. Com'è andata al timestamp.
+    /// se è lui. Una cartella non ha timestamp: un «Nome.ots» accanto a lei è di un file, e resta
+    /// dov'è (revisione del 12/12, B7). Com'è andata al timestamp.
     fn dopo_rinomina(&mut self, vecchio: &Path, nuovo: &Path) -> TimestampRinominato {
-        let timestamp = rinomina_il_timestamp(vecchio, nuovo, &self.piattaforma.radice_archivio());
+        let timestamp =
+            if nuovo.is_file() { rinomina_il_timestamp(vecchio, nuovo, &self.piattaforma.radice_archivio()) } else { TimestampRinominato::Nessuno };
         match timestamp {
             TimestampRinominato::Nessuno => {}
             TimestampRinominato::Seguito => diagnosi("rinomina: anche il timestamp"),
@@ -164,6 +242,7 @@ impl TascabileApp {
         }
         let vecchia = vecchio.to_string_lossy().into_owned();
         self.home.rinominato(&vecchia, nuovo);
+        self.gestore.rinominato();
         let nome = nuovo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if let Some(e) = self.editor_mut()
             && matches!(&e.origine, Origine::File(p) if p == vecchio)
@@ -189,7 +268,7 @@ impl TascabileApp {
         self.fuoco_al_documento();
         self.rinomina.foglio.chiudi();
         self.rinomina.aperto = false;
-        self.rinomina.percorso = None;
+        self.rinomina.scopo = None;
         if campo && self.piattaforma.keyboard_visible() {
             self.piattaforma.hide_keyboard();
         }
@@ -201,19 +280,23 @@ impl TascabileApp {
             return;
         }
         let campo = &self.rinomina.campo;
+        let (titolo, spiega, vuoto, pulsante) = match self.rinomina.scopo {
+            Some(Scopo::NuovaCartella(_)) => (crate::gestore::NUOVA_CARTELLA, SPIEGA_CARTELLA, NOME_CARTELLA, CREA),
+            _ => (RINOMINA, SPIEGA, NOME_NUOVO, FATTO),
+        };
         let scelta = self
             .rinomina
             .foglio
-            .mostra(ctx, RINOMINA, |ui| {
+            .mostra(ctx, titolo, |ui| {
                 let ctx = ui.ctx().clone();
                 let mut s = None;
-                ui.label(RichText::new(t(SPIEGA)).font(Carattere::Testo.font(&ctx, 15.0)).color(tema::matita()));
+                ui.label(RichText::new(t(spiega)).font(Carattere::Testo.font(&ctx, 15.0)).color(tema::matita()));
                 ui.add_space(12.0);
-                if ui.allocate_ui(vec2(ui.available_width(), tema::PULSANTE), |ui| campo.mostra(ui, NOME_NUOVO).clicked()).inner {
+                if ui.allocate_ui(vec2(ui.available_width(), tema::PULSANTE), |ui| campo.mostra(ui, vuoto).clicked()).inner {
                     s = Some(false);
                 }
                 ui.add_space(14.0);
-                if ui.add(Pulsante::new(FATTO, Peso::Principale)).clicked() {
+                if ui.add(Pulsante::new(pulsante, Peso::Principale)).clicked() {
                     s = Some(true);
                 }
                 ui.add_space(8.0);
