@@ -8,6 +8,7 @@ mod android_main;
 mod apertura;
 mod blocco;
 mod dizionario;
+mod elimina;
 mod fissa_data;
 mod foglio_aa;
 mod foglio_immagine;
@@ -418,6 +419,8 @@ pub struct TascabileApp {
     password_pdf: Option<schermo_pdf::Password>,
     /// Il foglio del rinomina di un file (`rinomina`, 7/11).
     rinomina: rinomina::StatoRinomina,
+    /// «Elimina» chiesto dalla Home o dal menu del documento aperto: la doppia domanda (14/12).
+    elimina: Option<elimina::DaEliminare>,
     /// «Le mie firme»: le firme salvate, da guardare ed eliminare (0.9.7).
     le_mie_firme: le_mie_firme::StatoLeMieFirme,
     /// La posizione di un PDF che si sta scrivendo sul suo thread, con pagina e pagine per la
@@ -735,6 +738,7 @@ impl TascabileApp {
             blocco: blocco::Blocco::all_avvio(blocco),
             password_pdf: None,
             rinomina: rinomina::StatoRinomina::default(),
+            elimina: None,
             le_mie_firme: le_mie_firme::StatoLeMieFirme::default(),
             scrittura_posizioni: None,
             dizionario: dizionario::Dizionario::default(),
@@ -1405,6 +1409,10 @@ impl TascabileApp {
             self.scegli(Scelta::Annulla);
             return;
         }
+        // La doppia domanda prima di eliminare: Indietro vale Annulla, a tutti e due i passi.
+        if self.indietro_elimina() {
+            return;
+        }
         // Il dialogo coi file saltati da un lavoro, o il foglio dell'avanzamento (il lavoro va
         // avanti).
         if self.schermata == Schermata::Home && self.lavori.indietro() {
@@ -1794,6 +1802,7 @@ impl TascabileApp {
             Azione::ApriCartella(cartella) => self.apri_in_file(cartella),
             Azione::Inizio => self.cambia_sezione(Sezione::Inizio),
             Azione::Rinomina { chiave, nome } => self.apri_rinomina(&chiave, &nome),
+            Azione::Elimina { chiave, nome } => self.chiedi_di_eliminare(&chiave, &nome),
             Azione::ConcediAccesso => self.piattaforma.chiedi_accesso_file(),
             Azione::Impostazioni => self.vai(Schermata::Impostazioni),
             Azione::NuovaCartella(dentro) => self.apri_nuova_cartella(&dentro),
@@ -2921,6 +2930,7 @@ impl TascabileApp {
             self.mostra_lavori(ui.ctx());
         }
         self.mostra_dialoghi_pseudonimi(ui.ctx());
+        self.mostra_domanda_elimina(ui.ctx());
         if self.dialogo.is_some() {
             self.mostra_dialogo(ui.ctx());
         }
@@ -8498,6 +8508,322 @@ mod test {
         assert!(!h.state().rinomina.aperto());
     }
 
+    // ---- 0.12.1, prova sul telefono del 14/12/2026: «manca la possibilità di rinominare i file
+    // e le scansioni toccando il titolo e manca la possibilità di eliminare i file»; «elimina va
+    // con doppia richiesta e il pulsante di conferma deve rimanere grigio per 2 secondi» ----
+
+    /// Dal menu di un recente della Home, «Elimina» sotto un filo: le due domande, poi il file va
+    /// nel cestino e lascia i recenti. Nella diagnosi i passi, mai il nome.
+    #[test]
+    fn un_recente_si_elimina_con_la_doppia_domanda() {
+        let (mut h, d) = telefono_con_recenti("elimina-recente", 1, &["Recente 0.docx"]);
+        let file = d.join("radice/Download/Recente 0.docx");
+        tocca(&mut h, &home::etichetta_menu("Recente 0"));
+        tocca(&mut h, elimina::ELIMINA);
+        h.get_by_label("Eliminare «Recente 0.docx»?");
+        h.get_by_label("Va nel cestino di Tascabile: per 30 giorni si può ripristinare.");
+        tocca(&mut h, elimina::ELIMINA);
+        conferma_l_eliminazione(&mut h);
+        aspetta_i_lavori(&mut h);
+        assert!(!file.exists());
+        assert_eq!(tascabile_files::Cestino::apri(&d.join("radice")).unwrap().voci().len(), 1);
+        assert!(h.state().home.recenti().is_empty(), "il recente è rimasto");
+        let diag = diagnosi_della_prova();
+        for riga in ["] elimina: chiesto, 1 voci\n", "] elimina: sì alla prima domanda\n", "] elimina: confermato alla seconda domanda\n"] {
+            assert!(diag.contains(riga), "manca «{riga}»:\n{diag}");
+        }
+        assert!(!diag.contains("Recente 0"), "{diag}");
+    }
+
+    /// Un documento arrivato da un'altra app non si elimina da qui, e non si chiede niente.
+    #[test]
+    fn un_recente_di_un_altra_app_non_si_elimina() {
+        let (piattaforma, d) = piattaforma_di_prova("elimina-uri");
+        let mut finti = Recenti::default();
+        finti.aggiungi(tascabile_files::Recente {
+            chiave: "content://com.whatsapp.provider.media/item/7".into(),
+            nome: "Referto Zanzibar.pdf".into(),
+            tipo: tascabile_files::Tipo::Pdf,
+            aperto_alle: 1,
+            pagine: None,
+            impronta: None,
+        });
+        finti.salva(&d.join("app").join(home::FILE_RECENTI)).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        tocca(&mut h, &home::etichetta_menu("Referto Zanzibar"));
+        tocca(&mut h, elimina::ELIMINA);
+        h.get_by_label(elimina::DA_ALTRA_APP);
+        assert!(h.state().elimina.is_none());
+        assert!(h.query_by_label_contains("Eliminare").is_none());
+    }
+
+    /// Nel lettore, dove si apre una scansione, il titolo ha la matita e si tocca: il foglio
+    /// «Rinomina» col nome scelto, e file, barra e recente prendono il nome nuovo. «Rinomina» c'è
+    /// anche nel menu. Sul telefono di 372 dp il nome lungo di una scansione è tagliato comunque,
+    /// e la matita c'è.
+    #[test]
+    fn il_pdf_si_rinomina_toccando_il_titolo() {
+        let (piattaforma, dir) = piattaforma_di_prova("titolo-pdf");
+        let percorso = dir.join("radice/Scansione 14-12-2026 10.30.pdf");
+        std::fs::write(&percorso, tascabile_pdf::prova::pdf(&[tascabile_pdf::prova::Pagina::bianca(595.0, 842.0)])).unwrap();
+        let mut h = telefono_di(TascabileApp::new(piattaforma, Instant::now()), egui::vec2(372.0, 827.0), 3.0);
+        h.state_mut().apri_file(&percorso, "Scansione 14-12-2026 10.30.pdf");
+        aspetta_il_lettore(&mut h);
+        assert_eq!(colore_del_testo(&h, icone::EDIT), Some(tema::matita()));
+        tocca(&mut h, rinomina::RINOMINA_IL_DOCUMENTO);
+        assert!(h.state().rinomina.aperto());
+        assert_eq!(h.state().rinomina.campo.testo(), "Scansione 14-12-2026 10.30");
+        h.state_mut().rinomina.campo = tascabile_touch::CampoTesto::new().con_testo("Scansione del contratto");
+        tocca(&mut h, rinomina::FATTO);
+        let nuovo = dir.join("radice/Scansione del contratto.pdf");
+        assert!(nuovo.is_file() && !percorso.exists());
+        assert_eq!(h.state().pdf.as_ref().unwrap().chiave.as_deref(), nuovo.to_str());
+        h.get_by_label("Scansione del contratto");
+        assert_eq!(h.state().home.recenti()[0].nome, "Scansione del contratto.pdf");
+        h.get_by_label("Rinominato: Scansione del contratto.pdf");
+        // Dal menu, lo stesso foglio; Indietro lo chiude senza cambiare niente.
+        tocca(&mut h, schermo_pdf::MENU);
+        h.run_steps(2);
+        tocca(&mut h, rinomina::RINOMINA);
+        assert_eq!(h.state().rinomina.campo.testo(), "Scansione del contratto");
+        indietro(&mut h);
+        assert!(!h.state().rinomina.aperto() && nuovo.is_file());
+    }
+
+    /// «Elimina» in fondo al menu del lettore, in rosso: le due domande, poi il PDF si chiude, va
+    /// nel cestino e lascia i recenti, e si torna alla Home.
+    #[test]
+    fn il_pdf_aperto_si_elimina_dal_menu() {
+        let (mut h, dir, percorso) = telefono_con_la_lettera("elimina-pdf", egui::vec2(412.0, 915.0), 2.625);
+        tocca(&mut h, schermo_pdf::MENU);
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, elimina::ELIMINA).scroll_to_me();
+        h.run_steps(4);
+        assert_eq!(colore_del_testo(&h, elimina::NEL_CESTINO), Some(tema::rosso()));
+        tocca(&mut h, elimina::ELIMINA);
+        h.get_by_label("Eliminare «Lettera Kilimangiaro.pdf»?");
+        assert!(h.query_by_label_contains(elimina::MODIFICHE_PERSE).is_none());
+        tocca(&mut h, elimina::ELIMINA);
+        conferma_l_eliminazione(&mut h);
+        aspetta_i_lavori(&mut h);
+        assert_eq!(h.state().schermata, Schermata::Home);
+        assert!(h.state().pdf.is_none());
+        assert!(!percorso.exists());
+        assert_eq!(tascabile_files::Cestino::apri(&dir.join("radice")).unwrap().voci().len(), 1);
+        assert!(h.state().home.recenti().is_empty(), "il recente è rimasto");
+        assert!(h.query_by_label("Salvare le modifiche?").is_none());
+    }
+
+    /// Un PDF con modifiche non salvate e la sua copia di recupero: la prima domanda dice che le
+    /// modifiche si perdono. «Annulla» lascia tutto com'era; confermato, il lettore si chiude
+    /// senza chiedere di salvare, la copia di recupero se ne va e il file va nel cestino.
+    #[test]
+    fn il_pdf_con_modifiche_si_elimina_senza_salvare() {
+        let (piattaforma, d) = piattaforma_di_prova("elimina-pdf-modificato");
+        let percorso = d.join("radice/Modulo Zanzibar.pdf");
+        std::fs::write(&percorso, tascabile_pdf::prova::modulo()).unwrap();
+        let mut app = TascabileApp::new(piattaforma, Instant::now());
+        app.ritardo_copia = Duration::from_millis(50);
+        let mut h = telefono(app);
+        h.state_mut().apri_file(&percorso, "Modulo Zanzibar.pdf");
+        aspetta_il_lettore(&mut h);
+        let copie = d.join("app/ripristino-pdf");
+        ruota_dagli_strumenti(&mut h);
+        let fine = Instant::now() + Duration::from_secs(10);
+        while !h.state().pdf_ha_la_copia() || std::fs::read_dir(&copie).map_or(0, |v| v.count()) != 2 {
+            assert!(Instant::now() < fine, "la copia di recupero non è arrivata");
+            std::thread::sleep(Duration::from_millis(10));
+            h.state_mut().aspetta_il_motore_pdf();
+            h.run_steps(1);
+        }
+        h.state_mut().elimina_documento_aperto();
+        h.run_steps(2);
+        h.get_by_label_contains(elimina::MODIFICHE_PERSE);
+        tocca(&mut h, "Annulla");
+        assert_eq!(h.state().schermata, Schermata::Pdf);
+        assert!(percorso.is_file() && h.state().pdf_ha_la_copia());
+        h.state_mut().elimina_documento_aperto();
+        h.run_steps(2);
+        tocca(&mut h, elimina::ELIMINA);
+        conferma_l_eliminazione(&mut h);
+        aspetta_i_lavori(&mut h);
+        assert_eq!(h.state().schermata, Schermata::Home);
+        assert!(h.query_by_label("Salvare le modifiche?").is_none());
+        assert!(!percorso.exists());
+        assert_eq!(std::fs::read_dir(&copie).map_or(0, |v| v.count()), 0, "la copia di recupero è rimasta");
+        assert_eq!(tascabile_files::Cestino::apri(&d.join("radice")).unwrap().voci().len(), 1);
+        assert!(!diagnosi_della_prova().contains("Zanzibar"));
+    }
+
+    /// Dalla Home e dal documento aperto si buttano solo i file della memoria del telefono: un
+    /// recente che punta fuori (qui la cartella privata dell'app) non si elimina, e non si chiede
+    /// niente. I file della memoria, anche in una sottocartella, sì.
+    #[test]
+    fn un_file_fuori_dalla_memoria_non_si_elimina() {
+        let (piattaforma, d) = piattaforma_di_prova("elimina-fuori");
+        let privato = d.join("app/privato.docx");
+        std::fs::create_dir_all(d.join("app")).unwrap();
+        std::fs::write(&privato, b"x").unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        h.state_mut().chiedi_di_eliminare(&privato.to_string_lossy(), "privato.docx");
+        h.run_steps(2);
+        h.get_by_label(elimina::FUORI_DALLA_MEMORIA);
+        assert!(h.state().elimina.is_none() && privato.is_file());
+        let radice = d.join("radice");
+        assert!(elimina::nella_memoria_del_telefono(&radice.join("Download/a.pdf"), &radice));
+        assert!(!elimina::nella_memoria_del_telefono(&radice.join("Download/../../app/privato.docx"), &radice));
+        assert!(!elimina::nella_memoria_del_telefono(&radice, &radice));
+        assert!(!elimina::nella_memoria_del_telefono(&privato, &radice));
+        assert!(!elimina::nella_memoria_del_telefono(&radice.join("Manca/../../app/x.docx"), &radice));
+        // Le cartelle delle prove passano per un «..» (`app/../target`): conta solo quello dopo la radice.
+        std::fs::create_dir_all(radice.join("Download")).unwrap();
+        std::fs::write(radice.join("Download/vero.pdf"), b"x").unwrap();
+        assert!(elimina::nella_memoria_del_telefono(&radice.join("Download/vero.pdf"), &radice));
+    }
+
+    /// Un documento dell'Editor mai salvato non ha un file: «Elimina» e il titolo lo dicono.
+    #[test]
+    fn un_documento_nuovo_non_si_elimina_e_non_si_rinomina() {
+        let mut h = telefono(app_di_prova("elimina-nuovo"));
+        nuovo_dalla_home(&mut h);
+        assert_eq!(h.state().schermata, Schermata::Editor);
+        h.state_mut().elimina_documento_aperto();
+        h.run_steps(2);
+        h.get_by_label(elimina::NON_E_UN_FILE);
+        assert!(h.state().elimina.is_none());
+        tocca(&mut h, rinomina::RINOMINA_IL_DOCUMENTO);
+        h.get_by_label("Questo documento non è ancora un file: salvalo, e il nome sarà il tuo.");
+        assert!(!h.state().rinomina.aperto());
+    }
+
+    /// L'Editor: il titolo si tocca e rinomina; «Elimina» è l'ultima voce del menu, in rosso.
+    #[test]
+    fn il_documento_si_rinomina_dal_titolo_e_si_elimina_dal_menu() {
+        let (piattaforma, d) = piattaforma_di_prova("editor-titolo");
+        let file = d.join("radice/Verbale Zanzibar.docx");
+        docx(&file, &["Prima riga"]);
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        h.state_mut().apri_file(&file, "Verbale Zanzibar.docx");
+        aspetta_l_apertura(&mut h);
+        assert_eq!(h.state().schermata, Schermata::Editor);
+        tocca(&mut h, rinomina::RINOMINA_IL_DOCUMENTO);
+        assert_eq!(h.state().rinomina.campo.testo(), "Verbale Zanzibar");
+        h.state_mut().rinomina.campo = tascabile_touch::CampoTesto::new().con_testo("Verbale Kilimangiaro");
+        tocca(&mut h, rinomina::FATTO);
+        let nuovo = d.join("radice/Verbale Kilimangiaro.docx");
+        assert!(nuovo.is_file() && !file.exists());
+        assert_eq!(editor(h.state()).nome, "Verbale Kilimangiaro.docx");
+        tocca(&mut h, schermo_editor::MENU);
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, elimina::ELIMINA).scroll_to_me();
+        h.run_steps(4);
+        assert_eq!(colore_del_testo(&h, elimina::NEL_CESTINO), Some(tema::rosso()));
+        tocca(&mut h, elimina::ELIMINA);
+        h.get_by_label("Eliminare «Verbale Kilimangiaro.docx»?");
+        tocca(&mut h, elimina::ELIMINA);
+        conferma_l_eliminazione(&mut h);
+        aspetta_i_lavori(&mut h);
+        assert_eq!(h.state().schermata, Schermata::Home);
+        assert!(!nuovo.exists());
+        assert_eq!(tascabile_files::Cestino::apri(&d.join("radice")).unwrap().voci().len(), 1);
+    }
+
+    /// Le Slide: il titolo si tocca e rinomina (la barra dice il nome nuovo), «Rinomina» ed
+    /// «Elimina» stanno nel menu.
+    #[test]
+    fn le_slide_si_rinominano_dal_titolo_e_si_eliminano_dal_menu() {
+        let (piattaforma, dir) = piattaforma_di_prova("slide-titolo");
+        let percorso = dir.join("radice/Lezione Zanzibar.pptx");
+        std::fs::write(&percorso, tascabile_slide::prova::LEZIONE).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        h.state_mut().apri_file(&percorso, "Lezione Zanzibar.pptx");
+        aspetta_le_slide(&mut h);
+        tocca(&mut h, rinomina::RINOMINA_IL_DOCUMENTO);
+        assert_eq!(h.state().rinomina.campo.testo(), "Lezione Zanzibar");
+        h.state_mut().rinomina.campo = tascabile_touch::CampoTesto::new().con_testo("Lezione Kilimangiaro");
+        tocca(&mut h, rinomina::FATTO);
+        let nuovo = dir.join("radice/Lezione Kilimangiaro.pptx");
+        assert!(nuovo.is_file() && !percorso.exists());
+        h.get_by_label("Lezione Kilimangiaro");
+        assert_eq!(h.state().slide.as_ref().unwrap().chiave.as_deref(), nuovo.to_str());
+        dal_menu_delle_slide(&mut h, rinomina::RINOMINA);
+        assert_eq!(h.state().rinomina.campo.testo(), "Lezione Kilimangiaro");
+        indietro(&mut h);
+        dal_menu_delle_slide(&mut h, elimina::ELIMINA);
+        h.get_by_label("Eliminare «Lezione Kilimangiaro.pptx»?");
+        tocca(&mut h, elimina::ELIMINA);
+        conferma_l_eliminazione(&mut h);
+        aspetta_i_lavori(&mut h);
+        assert_eq!(h.state().schermata, Schermata::Home);
+        assert!(!nuovo.exists());
+    }
+
+    /// I fogli di calcolo non hanno un menu: il titolo si tocca e rinomina, e la barra dice il
+    /// nome nuovo.
+    #[test]
+    fn il_foglio_di_calcolo_si_rinomina_dal_titolo() {
+        let (piattaforma, dir) = piattaforma_di_prova("foglio-titolo");
+        let percorso = dir.join("radice/Turni Zanzibar.xlsx");
+        std::fs::write(&percorso, tascabile_foglio::prova::cartella_di_prova()).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        h.state_mut().apri_file(&percorso, "Turni Zanzibar.xlsx");
+        aspetta_il_foglio(&mut h);
+        tocca(&mut h, rinomina::RINOMINA_IL_DOCUMENTO);
+        assert_eq!(h.state().rinomina.campo.testo(), "Turni Zanzibar");
+        h.state_mut().rinomina.campo = tascabile_touch::CampoTesto::new().con_testo("Turni di dicembre");
+        tocca(&mut h, rinomina::FATTO);
+        let nuovo = dir.join("radice/Turni di dicembre.xlsx");
+        assert!(nuovo.is_file() && !percorso.exists());
+        h.get_by_label("Turni di dicembre");
+        assert_eq!(h.state().foglio.as_ref().unwrap().chiave.as_deref(), nuovo.to_str());
+    }
+
+    /// La domanda chiesta da un documento aperto non sopravvive a un altro documento arrivato nel
+    /// frattempo (come con «Apri con»): se ne va senza eliminare niente.
+    #[test]
+    fn la_domanda_se_ne_va_se_il_documento_cambia() {
+        let (mut h, dir, percorso) = telefono_con_la_lettera("elimina-cambia", egui::vec2(412.0, 915.0), 2.625);
+        let altro = dir.join("radice/Altro.pdf");
+        std::fs::write(&altro, tascabile_pdf::prova::pdf(&[tascabile_pdf::prova::Pagina::bianca(595.0, 842.0)])).unwrap();
+        h.state_mut().elimina_documento_aperto();
+        h.run_steps(2);
+        tocca(&mut h, elimina::ELIMINA);
+        h.get_by_label(elimina::CONFERMI);
+        h.state_mut().apri_file(&altro, "Altro.pdf");
+        aspetta_il_lettore(&mut h);
+        h.run_steps(10);
+        assert!(h.query_by_label(elimina::CONFERMI).is_none());
+        assert!(h.state().elimina.is_none());
+        assert!(percorso.is_file() && altro.is_file());
+        aspetta_i_lavori(&mut h);
+        assert!(tascabile_files::Cestino::apri(&dir.join("radice")).unwrap().voci().is_empty());
+    }
+
+    /// Le viste, l'ordine e il filtro della sezione «File» su una riga sola (prima erano due),
+    /// che scorre: a 372 dp gli ultimi pulsanti partono fuori dallo schermo, la freccetta dice che
+    /// la fila continua e la fa scorrere.
+    #[test]
+    fn i_filtri_della_cartella_stanno_su_una_riga_che_scorre() {
+        let (piattaforma, d) = piattaforma_di_prova("filtri-una-riga");
+        let radice = d.join("radice");
+        std::fs::create_dir_all(radice.join("Download")).unwrap();
+        std::fs::write(radice.join("Download/Verbale Zanzibar.docx"), b"verbale").unwrap();
+        let mut h = telefono_di(TascabileApp::new(piattaforma, Instant::now()), egui::vec2(372.0, 827.0), 3.0);
+        tocca(&mut h, "Download");
+        let fila = [gestore::VISTA_CARTELLE, gestore::VISTA_TUTTI, gestore::ORDINE_USO, gestore::FILTRO_TUTTI];
+        let y: Vec<f32> = fila.iter().map(|e| h.get_by_role_and_label(Role::Button, e).rect().center().y).collect();
+        assert!(y.iter().all(|v| (v - y[0]).abs() < 0.5), "non sono su una riga: {y:?}");
+        assert!(h.get_by_role_and_label(Role::Button, gestore::FILTRO_TUTTI).rect().left() > 372.0, "«Tutti i tipi» dovrebbe partire fuori");
+        let freccetta = h.get_by_role_and_label(Role::Button, tascabile_touch::FILTRI_DOPO).rect();
+        assert!(freccetta.right() <= 372.0 + 0.5);
+        mostra_nella_fila(&mut h, gestore::FILTRO_TUTTI);
+        let r = h.get_by_role_and_label(Role::Button, gestore::FILTRO_TUTTI).rect();
+        assert!(r.left() >= 0.0 && r.right() <= 372.0, "{r:?}");
+        h.get_by_role_and_label(Role::Button, tascabile_touch::FILTRI_PRIMA);
+        filtra_per(&mut h, "Documenti");
+        assert_eq!(h.state().gestore.filtro(), Some(tascabile_files::Genere::Documento));
+    }
+
     #[test]
     fn il_menu_di_un_recente_condivide_e_toglie() {
         let (mut h, d) = telefono_con_recenti("menu-recente", 2, &["Recente 0.docx"]);
@@ -9863,7 +10189,7 @@ mod test {
         tocca(&mut h, "Download");
         assert!(acceso(&h, gestore::VISTA_CARTELLE) && !acceso(&h, gestore::VISTA_TUTTI));
         assert!(h.query_by_label("Relazione.docx").is_none());
-        tocca(&mut h, gestore::VISTA_TUTTI);
+        tocca_nella_fila(&mut h, gestore::VISTA_TUTTI);
         // Si leggono su un thread: intanto «Cerco i file…».
         finche(&mut h, "tutti i file", |h| h.query_by_label(gestore::CERCO_I_DOCUMENTI).is_none());
         h.get_by_role_and_label(Role::Button, "Relazione.docx");
@@ -11330,10 +11656,38 @@ mod test {
         h.run_steps(3);
     }
 
+    /// Nella sezione «File»: fa scorrere la fila delle viste e dei filtri con le freccette, come
+    /// col dito, finché il pulsante `etichetta` non sta tutto fuori da loro (dal 14/12/2026 la
+    /// fila è una sola e scorre: su un telefono stretto l'ultimo pulsante parte fuori dallo
+    /// schermo).
+    fn mostra_nella_fila(h: &mut Telefono, etichetta: &str) {
+        for _ in 0..8 {
+            let r = h.get_by_role_and_label(Role::Button, etichetta).rect();
+            let dopo = h.query_by_label(tascabile_touch::FILTRI_DOPO).map(|n| n.rect());
+            let prima = h.query_by_label(tascabile_touch::FILTRI_PRIMA).map(|n| n.rect());
+            if dopo.is_some_and(|f| r.right() > f.left()) {
+                tocca(h, tascabile_touch::FILTRI_DOPO);
+            } else if prima.is_some_and(|f| r.left() < f.right()) {
+                tocca(h, tascabile_touch::FILTRI_PRIMA);
+            } else {
+                return;
+            }
+        }
+        panic!("«{etichetta}» non si porta in vista nella fila dei filtri");
+    }
+
+    /// Nella sezione «File»: porta in vista il pulsante `etichetta` della fila dei filtri e lo
+    /// tocca.
+    fn tocca_nella_fila(h: &mut Telefono, etichetta: &str) {
+        mostra_nella_fila(h, etichetta);
+        tocca(h, etichetta);
+    }
+
     /// Nella sezione «File»: apre il menu dell'ordine (il pulsante dice l'ordine di adesso) e
     /// sceglie `voce`, una chiave o «Inverti l'ordine».
     fn ordina_per(h: &mut Telefono, voce: &str) {
         let adesso = gestore::nome_della_chiave(h.state().gestore.ordine().chiave);
+        mostra_nella_fila(h, adesso);
         tocca(h, adesso);
         tocca_l_ultima(h, voce);
     }
@@ -11342,6 +11696,7 @@ mod test {
     /// sceglie `voce`, un genere o «Tutti i tipi».
     fn filtra_per(h: &mut Telefono, voce: &str) {
         let adesso = gestore::nome_del_filtro(h.state().gestore.filtro());
+        mostra_nella_fila(h, adesso);
         tocca(h, adesso);
         tocca_l_ultima(h, voce);
     }
@@ -12568,10 +12923,16 @@ mod test {
             }
             assert_eq!(colore_del_testo(&h, pdf_lavoro::SALVA_COPIA), Some(tema::inchiostro()));
             assert_eq!(colore_del_testo(&h, schermo_pdf::SPIEGA_SALVA_COPIA), Some(tema::matita()));
+            // Salva in cima si vede; le voci in fondo (Informazioni, Elimina dal 14/12/2026) si
+            // raggiungono, sul telefono più basso scorrendo il menu.
             let schermo = egui::Rect::from_min_size(egui::Pos2::ZERO, misura);
-            for voce in [pdf_lavoro::SALVA, schermo_pdf::INFORMAZIONI] {
+            let r = h.get_by_role_and_label(Role::Button, pdf_lavoro::SALVA).rect();
+            assert!(schermo.contains_rect(r), "{nome}: «Salva» esce dallo schermo: {r:?}");
+            for voce in [schermo_pdf::INFORMAZIONI, elimina::ELIMINA] {
+                h.get_by_role_and_label(Role::Button, voce).scroll_to_me();
+                h.run_steps(4);
                 let r = h.get_by_role_and_label(Role::Button, voce).rect();
-                assert!(schermo.contains_rect(r), "{nome}: «{voce}» esce dallo schermo: {r:?}");
+                assert!(schermo.contains_rect(r), "{nome}: «{voce}» non si raggiunge: {r:?}");
             }
             if misura.x < 400.0 {
                 h.get_by_role_and_label(Role::Button, pdf_lavoro::RIPETI_MODIFICA);
@@ -12969,22 +13330,24 @@ mod test {
         assert!(in_ordine(&h, &["Zeta", "Alfa.pdf", "Beta.docx", "Gamma.pdf"]), "non sono per nome");
         assert_eq!(std::fs::read_to_string(d.join("app").join(gestore::FILE_ORDINE)).unwrap(), "nome");
         // Anche «Tutti i file», nei due ordini.
-        tocca(&mut h, gestore::VISTA_TUTTI);
+        tocca_nella_fila(&mut h, gestore::VISTA_TUTTI);
         finche(&mut h, "tutti i file", |h| h.query_by_label(gestore::CERCO_I_DOCUMENTI).is_none());
         assert!(in_ordine(&h, &["Alfa.pdf", "Beta.docx", "Gamma.pdf"]), "tutti i file non sono per nome");
         ordina_per(&mut h, gestore::ORDINE_USO);
         assert!(in_ordine(&h, &["Beta.docx", "Gamma.pdf", "Alfa.pdf"]), "tutti i file non sono dal più recente");
-        // I comandi stanno nello schermo stretto: le due viste, e sotto l'ordine e il filtro su una riga.
+        // Dal 14/12/2026 le due viste, l'ordine e il filtro stanno su una riga sola che scorre: sullo
+        // schermo stretto ognuno si porta in vista con la freccetta, e allora ci sta tutto.
         let schermo = egui::Rect::from_min_size(egui::Pos2::ZERO, misura);
-        for b in [gestore::VISTA_CARTELLE, gestore::VISTA_TUTTI, gestore::ORDINE_USO, gestore::FILTRO_TUTTI] {
+        let fila = [gestore::VISTA_CARTELLE, gestore::VISTA_TUTTI, gestore::ORDINE_USO, gestore::FILTRO_TUTTI];
+        let y = h.get_by_role_and_label(Role::Button, gestore::VISTA_CARTELLE).rect().center().y;
+        for b in fila {
+            assert!((h.get_by_role_and_label(Role::Button, b).rect().center().y - y).abs() < 1.0, "«{b}» non è sulla riga delle viste");
+            mostra_nella_fila(&mut h, b);
             let r = h.get_by_role_and_label(Role::Button, b).rect();
             assert!(schermo.contains_rect(r), "«{b}» esce dallo schermo: {r:?}");
         }
-        let (ordine, filtro) =
-            (h.get_by_role_and_label(Role::Button, gestore::ORDINE_USO).rect(), h.get_by_role_and_label(Role::Button, gestore::FILTRO_TUTTI).rect());
-        assert!((ordine.center().y - filtro.center().y).abs() < 1.0, "l'ordine e il filtro non sono sulla stessa riga");
         // Il menu aperto sta nello schermo, con tutte le sue voci.
-        tocca(&mut h, gestore::ORDINE_USO);
+        tocca_nella_fila(&mut h, gestore::ORDINE_USO);
         for voce in [gestore::ORDINE_NOME, gestore::ORDINE_MISURA, gestore::ORDINE_GENERE, gestore::INVERTI_ORDINE] {
             let r = h.get_by_label(voce).rect();
             assert!(schermo.contains_rect(r), "nel menu dell'ordine «{voce}» esce dallo schermo: {r:?}");
@@ -13292,6 +13655,20 @@ mod test {
         (h, radice)
     }
 
+    /// La seconda domanda prima di eliminare (14/12/2026): «Conferma» è grigio e non risponde,
+    /// dopo due secondi (otto passi del banco di prova) si accende e si tocca.
+    fn conferma_l_eliminazione(h: &mut Telefono) {
+        h.get_by_label(elimina::CONFERMI);
+        let conferma = h.get_by_role_and_label(Role::Button, elimina::CONFERMA);
+        assert!(conferma.accesskit_node().is_disabled(), "«Conferma» acceso subito");
+        conferma.click();
+        h.run_steps(2);
+        h.get_by_label(elimina::CONFERMI);
+        h.run_steps(8);
+        assert!(!h.get_by_role_and_label(Role::Button, elimina::CONFERMA).accesskit_node().is_disabled(), "«Conferma» ancora grigio");
+        tocca(h, elimina::CONFERMA);
+    }
+
     /// Il menu del documento di Download, poi la voce `voce`.
     fn dal_menu_del_verbale(h: &mut Telefono, voce: &str) {
         tocca(h, &home::etichetta_menu_file("Verbale Zanzibar.docx"));
@@ -13333,8 +13710,23 @@ mod test {
         // «Annulla»: resta dov'è.
         tocca(&mut h, "Annulla");
         assert!(radice.join("Download/Verbale Zanzibar.docx").is_file());
+        // «Annulla» alla seconda domanda, e Indietro: resta dov'è anche così.
         dal_menu_del_verbale(&mut h, gestore::ELIMINA);
         tocca(&mut h, gestore::ELIMINA);
+        h.get_by_label(elimina::CONFERMI);
+        h.get_by_label("Tocca «Conferma» per eliminare «Verbale Zanzibar.docx»: va nel cestino di Tascabile, dove resta 30 giorni.");
+        // Il primo fotogramma la domanda si misura e poi va al centro: il dito arriva dopo.
+        h.run_steps(2);
+        tocca(&mut h, "Annulla");
+        assert!(h.query_by_label(elimina::CONFERMI).is_none());
+        dal_menu_del_verbale(&mut h, gestore::ELIMINA);
+        tocca(&mut h, gestore::ELIMINA);
+        indietro(&mut h);
+        assert!(h.query_by_label(elimina::CONFERMI).is_none());
+        assert!(radice.join("Download/Verbale Zanzibar.docx").is_file());
+        dal_menu_del_verbale(&mut h, gestore::ELIMINA);
+        tocca(&mut h, gestore::ELIMINA);
+        conferma_l_eliminazione(&mut h);
         aspetta_i_lavori(&mut h);
         assert!(!radice.join("Download/Verbale Zanzibar.docx").exists());
         let cestino = tascabile_files::Cestino::apri(&radice).unwrap();
@@ -13421,6 +13813,7 @@ mod test {
         assert_eq!(h.state().gestore.nel_cestino(), Some(0));
         dal_menu_del_verbale(&mut h, gestore::ELIMINA);
         tocca(&mut h, gestore::ELIMINA);
+        conferma_l_eliminazione(&mut h);
         aspetta_i_lavori(&mut h);
         assert!(!radice.join("Download/Verbale Zanzibar.docx").exists());
         tocca(&mut h, gestore::cestino::CESTINO);
@@ -13548,10 +13941,12 @@ mod test {
         // «Scegli tutti»: anche la cartella.
         tocca(&mut h, gestore::SCEGLI_TUTTI);
         h.get_by_label("3 scelti");
-        // Elimina: una domanda sola, col numero.
+        // Elimina: le due domande, col numero.
         tocca(&mut h, gestore::ELIMINA);
         h.get_by_label("Eliminare 3 elementi?");
         tocca(&mut h, gestore::ELIMINA);
+        h.get_by_label("Tocca «Conferma» per eliminare 3 elementi: vanno nel cestino di Tascabile, dove restano 30 giorni.");
+        conferma_l_eliminazione(&mut h);
         aspetta_i_lavori(&mut h);
         assert!(h.state().gestore.scelti().is_none(), "la selezione è rimasta");
         assert_eq!(tascabile_files::Cestino::apri(&radice).unwrap().voci().len(), 3);
@@ -14224,7 +14619,7 @@ mod test {
             assert!(!si_vede(&h, nome), "col filtro delle immagini «{nome}» si vede");
         }
         // «Tutti i file»: anche quelle delle sottocartelle, e solo le immagini.
-        tocca(&mut h, gestore::VISTA_TUTTI);
+        tocca_nella_fila(&mut h, gestore::VISTA_TUTTI);
         finche(&mut h, "tutti i file", |h| h.query_by_label(gestore::CERCO_I_DOCUMENTI).is_none());
         for nome in ["ferita.jpg", "schermata.PNG", "dentro.jpg"] {
             assert!(si_vede(&h, nome), "in «Tutti i file» col filtro «{nome}» non si vede");
@@ -14235,7 +14630,7 @@ mod test {
         finche(&mut h, "tutti i file", |h| h.query_by_label(gestore::CERCO_I_DOCUMENTI).is_none());
         assert!(si_vede(&h, "Turni.xlsx") && !si_vede(&h, "dentro.jpg"));
         // In una cartella senza file di quel genere lo dice, e non dice «vuota».
-        tocca(&mut h, gestore::VISTA_CARTELLE);
+        tocca_nella_fila(&mut h, gestore::VISTA_CARTELLE);
         filtra_per(&mut h, "Video");
         tocca(&mut h, "Lavoro");
         h.get_by_label("Nessun file di questo tipo qui.");

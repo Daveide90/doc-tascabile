@@ -274,6 +274,27 @@ fn tr(s: &str) -> String {
     tascabile_touch::t(s).to_string()
 }
 
+/// Fa scorrere la fila delle viste e dei filtri della sezione «File» con la freccetta, come col
+/// dito, finché il pulsante `etichetta` non sta tutto fuori dalle freccette (dalla 0.12.1 la fila
+/// è una sola e scorre: su un telefono stretto gli ultimi pulsanti partono fuori dallo schermo).
+fn mostra_nella_fila(h: &mut Harness<'_, TascabileApp>, etichetta: &str) {
+    let (dopo, prima) = (tr(tascabile_touch::FILTRI_DOPO), tr(tascabile_touch::FILTRI_PRIMA));
+    for _ in 0..8 {
+        let r = h.get_by_label(etichetta).rect();
+        let destra = h.query_by_label(&dopo).map(|n| n.rect());
+        let sinistra = h.query_by_label(&prima).map(|n| n.rect());
+        if destra.is_some_and(|f| r.right() > f.left()) {
+            h.get_by_label(&dopo).click();
+        } else if sinistra.is_some_and(|f| r.left() < f.right()) {
+            h.get_by_label(&prima).click();
+        } else {
+            return;
+        }
+        passi(h, 3);
+    }
+    panic!("«{etichetta}» non si porta in vista nella fila dei filtri");
+}
+
 /// Un testo con dei valori nella lingua dell'app, come lo scrive `tf!`.
 fn trf(modello: &str, valori: &[&dyn std::fmt::Display]) -> String {
     tascabile_touch::lingua::tf(modello, valori)
@@ -2798,6 +2819,7 @@ fn schermate_del_gestore() {
                         });
                         passi(h, 4);
                     };
+                    mostra_nella_fila(&mut h, &tr("Ultimo utilizzo"));
                     h.get_by_label(&tr("Ultimo utilizzo")).click();
                     passi(&mut h, 4);
                     for voce in ["Nome", "Dimensione", "Tipo", "Inverti l'ordine"] {
@@ -2807,6 +2829,7 @@ fn schermate_del_gestore() {
                     foto(&mut h, "file-menu-ordine");
                     chiudi(&mut h);
                     assert!(h.query_by_label(&tr("Inverti l'ordine")).is_none(), "{}: il menu dell'ordine non si è chiuso", nome("file-menu-ordine"));
+                    mostra_nella_fila(&mut h, &tr("Tutti i tipi"));
                     h.get_by_label(&tr("Tutti i tipi")).click();
                     passi(&mut h, 4);
                     for voce in ["Immagini", "Video", "Audio", "Archivi", "Altro"] {
@@ -2871,6 +2894,17 @@ fn schermate_del_gestore() {
                     };
                     dal_menu(&mut h, "Elimina");
                     h.get_by_label(&tr("Elimina")).click();
+                    passi(&mut h, 4);
+                    // 0.12.1: la seconda domanda, con «Conferma» grigio per due secondi.
+                    h.get_by_label(&tr("Confermi l'eliminazione?"));
+                    assert!(
+                        h.get_by_label(&tr("Conferma")).accesskit_node().is_disabled(),
+                        "{}: «Conferma» acceso subito",
+                        nome("conferma-elimina-2")
+                    );
+                    foto(&mut h, "conferma-elimina-2");
+                    passi(&mut h, 10);
+                    h.get_by_label(&tr("Conferma")).click();
                     finche(&mut h, "la circolare nel cestino", &|| !circolare.exists());
                     h.get_by_label(&tr("Cestino")).scroll_to_me();
                     passi(&mut h, 12);

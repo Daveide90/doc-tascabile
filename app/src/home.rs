@@ -245,6 +245,13 @@ pub enum Azione {
         chiave: String,
         nome: String,
     },
+    /// «Elimina» nel menu di un recente o di un file trovato (14/12/2026): la chiave (un
+    /// percorso, o l'URI di un documento arrivato da un'altra app, che non si elimina) e il nome.
+    /// Prima la doppia domanda (`elimina`).
+    Elimina {
+        chiave: String,
+        nome: String,
+    },
     ConcediAccesso,
     Impostazioni,
     /// «Nuova cartella» in testa a una cartella della sezione «File»: il foglio col nome, per
@@ -795,7 +802,8 @@ impl Home {
         Some(azione)
     }
 
-    /// Il menu di un recente, se è aperto: Apri, Condividi, Rinomina, Togli dai recenti.
+    /// Il menu di un recente, se è aperto: Apri, Condividi, Rinomina, Togli dai recenti e, sotto
+    /// un filo, Elimina (14/12/2026: il file nel cestino, dopo la doppia domanda).
     fn mostra_menu(&mut self, ctx: &egui::Context) -> Option<Azione> {
         let (chiave, angolo) = self.menu.clone()?;
         let scelta = Menu::new(egui::Id::new("menu_recente"))
@@ -803,6 +811,8 @@ impl Home {
             .voce(icone::SHARE, "Condividi")
             .voce(icone::DRIVE_FILE_RENAME_OUTLINE, RINOMINA)
             .voce(icone::CLOSE, "Togli dai recenti")
+            .separatore()
+            .voce(icone::DELETE, crate::elimina::ELIMINA)
             .mostra(ctx, angolo)?;
         self.menu = None;
         let r = self.recenti.voci().iter().find(|r| r.chiave == chiave).cloned()?;
@@ -815,6 +825,7 @@ impl Home {
                 self.dimentica(&r.chiave);
                 None
             }
+            SceltaMenu::Voce(4) => Some(Azione::Elimina { chiave: r.chiave, nome: r.nome }),
             _ => None,
         }
     }

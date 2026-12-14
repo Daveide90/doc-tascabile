@@ -37,7 +37,15 @@ pub struct BarraAlta<'a> {
     indietro: Option<&'a str>,
     azioni: Vec<PulsanteIcona<'a>>,
     principale: Option<Pulsante<'a>>,
+    /// Il titolo si tocca (il nome del documento, per rinominarlo): l'etichetta per
+    /// l'accessibilità. Una matita grigia dopo il nome lo dice.
+    toccabile: Option<&'a str>,
 }
+
+/// La matita del titolo che si tocca, e lo stacco fra lei e il titolo: piccola e vicina, perché a
+/// 372 dp, con tre azioni, un nome come «Consenso Zanzibar» ci stia ancora intero.
+const MATITA: f32 = 16.0;
+const DOPO_IL_TITOLO: f32 = 4.0;
 
 /// Che cosa è stato toccato nella barra alta.
 #[derive(Debug)]
@@ -47,6 +55,8 @@ pub struct RispostaBarraAlta {
     pub azione: Option<usize>,
     /// Il pulsante principale.
     pub principale: bool,
+    /// Il titolo, se si tocca ([`BarraAlta::titolo_toccabile`]).
+    pub titolo: bool,
     pub response: Response,
 }
 
@@ -61,7 +71,7 @@ impl<'a> BarraAlta<'a> {
 
     /// Una barra col titolo com'è: il nome di un documento o di una cartella, che non si traduce.
     pub fn nome_proprio(titolo: &'a str) -> Self {
-        Self { titolo, sottotitolo: None, stato: None, indietro: None, azioni: Vec::new(), principale: None }
+        Self { titolo, sottotitolo: None, stato: None, indietro: None, azioni: Vec::new(), principale: None, toccabile: None }
     }
 
     /// Il pulsante principale con testo, in fondo a destra: le azioni stanno alla sua sinistra.
@@ -90,6 +100,16 @@ impl<'a> BarraAlta<'a> {
     /// Un'azione a destra; le azioni stanno nell'ordine in cui si aggiungono.
     pub fn azione(mut self, pulsante: PulsanteIcona<'a>) -> Self {
         self.azioni.push(pulsante);
+        self
+    }
+
+    /// Il titolo si tocca, con questa etichetta per l'accessibilità: dopo il nome compare una
+    /// matita grigia (se non è lei a tagliare un nome che senza starebbe intero: [`con_la_matita`]),
+    /// e il tocco arriva in [`RispostaBarraAlta::titolo`]. Il bersaglio è alto quanto la barra e
+    /// va dal titolo alla matita, o alla fine del sottotitolo se è più lungo (richiesta
+    /// dell'autore del 14/12/2026: rinominare i documenti toccando il titolo).
+    pub fn titolo_toccabile(mut self, etichetta: &'a str) -> Self {
+        self.toccabile = Some(crate::lingua::t(etichetta));
         self
     }
 
@@ -137,7 +157,18 @@ impl<'a> BarraAlta<'a> {
         };
         let largo = destra - sinistra;
         let ctx = ui.ctx().clone();
-        let titolo = testo_tagliato(ui, self.titolo, Carattere::Grassetto.font(&ctx, 17.0), tema::inchiostro(), largo);
+        let font = Carattere::Grassetto.font(&ctx, 17.0);
+        // La matita, se il titolo si tocca e se non è lei a tagliare un nome che senza starebbe
+        // intero ([`con_la_matita`]).
+        let matita = self
+            .toccabile
+            .map(|_| ui.painter().layout_no_wrap(icone::EDIT.to_owned(), Carattere::Icona.font(&ctx, MATITA), tema::matita()))
+            .filter(|m| {
+                let intero = ui.painter().layout_no_wrap(self.titolo.to_owned(), font.clone(), tema::inchiostro()).size().x;
+                con_la_matita(intero, largo, m.size().x + DOPO_IL_TITOLO)
+            });
+        let per_la_matita = matita.as_ref().map_or(0.0, |g| g.size().x + DOPO_IL_TITOLO);
+        let titolo = testo_tagliato(ui, self.titolo, font, tema::inchiostro(), largo - per_la_matita);
         let icona = self.stato.map(|(i, c)| ui.painter().layout_no_wrap(i.to_owned(), Carattere::IconaPiena.font(&ctx, 14.0), c));
         let davanti = icona.as_ref().map_or(0.0, |g| g.size().x + 4.0);
         let sotto = self.sottotitolo.map(|s| testo_tagliato(ui, s, Carattere::Testo.font(&ctx, 12.5), tema::matita(), largo - davanti));
@@ -148,8 +179,25 @@ impl<'a> BarraAlta<'a> {
         };
         let y = rect.center().y - (titolo.size().y + alto_sotto) / 2.0;
         let posto = Rect::from_min_size(pos2(sinistra, y), titolo.size());
+        // Il titolo che si tocca: il bersaglio prima dei testi, perché il fondo premuto vada sotto.
+        let mut titolo_toccato = false;
+        if let Some(etichetta) = self.toccabile {
+            let fine_sotto = sotto.as_ref().map_or(sinistra, |s| sinistra + davanti + s.size().x);
+            let fine = (posto.right() + per_la_matita).max(fine_sotto).min(destra) + 2.0;
+            let zona = Rect::from_min_max(pos2(sinistra, rect.top()), pos2(fine, rect.bottom()));
+            let r = ui.interact(zona, ui.id().with("titolo toccabile"), Sense::click());
+            r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, etichetta));
+            if r.is_pointer_button_down_on() {
+                let fondo = Rect::from_min_max(pos2(sinistra - 4.0, rect.top() + 6.0), pos2(fine, rect.bottom() - 6.0));
+                ui.painter().rect_filled(fondo, CornerRadius::same(8), tema::premuto());
+            }
+            titolo_toccato = r.clicked();
+        }
         ui.painter().galley(posto.min, titolo, Color32::PLACEHOLDER);
         ui.allocate_rect(posto, Sense::hover()).widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, self.titolo));
+        if let Some(m) = matita {
+            ui.painter().galley(pos2(posto.right() + DOPO_IL_TITOLO, posto.center().y - m.size().y / 2.0), m, Color32::PLACEHOLDER);
+        }
         if let (Some(s), Some(testo)) = (sotto, self.sottotitolo) {
             let centro = posto.bottom() + alto_sotto / 2.0;
             if let Some(i) = icona {
@@ -159,8 +207,16 @@ impl<'a> BarraAlta<'a> {
             ui.painter().galley(posto.min, s, Color32::PLACEHOLDER);
             ui.allocate_rect(posto, Sense::hover()).widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, testo));
         }
-        RispostaBarraAlta { indietro, azione, principale, response }
+        RispostaBarraAlta { indietro, azione, principale, titolo: titolo_toccato, response }
     }
+}
+
+/// Se dopo un titolo largo `intero` (senza tagli) c'è posto per la matita larga `matita` (con lo
+/// stacco), in uno spazio `largo`. Il nome viene prima: se sta intero solo senza la matita, la
+/// matita non c'è (il titolo si tocca lo stesso). Se il nome è tagliato comunque, come quello di
+/// una scansione, la matita c'è e il taglio arriva un po' prima.
+fn con_la_matita(intero: f32, largo: f32, matita: f32) -> bool {
+    intero + matita <= largo || intero > largo
 }
 
 /// C'è il pulsante principale: le azioni non partono dal bordo.
@@ -851,6 +907,72 @@ mod test {
         h.get_by_label("Crea PDF").click();
         h.run_steps(2);
         assert_eq!(h.state().0, 0);
+    }
+
+    /// Il titolo che si tocca (per rinominare il documento): la matita grigia dopo il nome, il
+    /// bersaglio alto quanto la barra che arriva fino a lei, e il tocco che arriva a chi disegna.
+    /// La freccia indietro e le azioni restano loro.
+    #[test]
+    fn il_titolo_toccabile_ha_la_matita_e_risponde() {
+        #[derive(Default)]
+        struct Toccati {
+            titolo: u32,
+            indietro: u32,
+            azioni: Vec<usize>,
+        }
+        let mut h = banco(
+            |ui, v: &mut Toccati| {
+                let r = barra_del_documento("Scansione 14-12-2026 10.30.pdf").titolo_toccabile("Rinomina il documento").mostra(ui);
+                v.titolo += u32::from(r.titolo);
+                v.indietro += u32::from(r.indietro);
+                v.azioni.extend(r.azione);
+            },
+            Toccati::default(),
+        );
+        let titolo = rettangolo_del_testo(&h, "Scansione 14-12-2026 10.30.pdf").unwrap();
+        let matita = rettangolo_del_testo(&h, icone::EDIT).unwrap();
+        assert!(matita.left() >= titolo.right() && (matita.center().y - titolo.center().y).abs() < 2.0, "{titolo:?} {matita:?}");
+        assert_eq!(colore_del_testo(&h, icone::EDIT), Some(tema::matita()));
+        let bersaglio = h.get_by_label("Rinomina il documento").rect();
+        let indietro = h.get_by_label("Indietro").rect();
+        assert!(bersaglio.left() >= indietro.right() && bersaglio.right() >= matita.right(), "{bersaglio:?}");
+        assert!(bersaglio.right() <= h.get_by_label("Annulla").rect().left(), "{bersaglio:?}");
+        assert_eq!((bersaglio.top(), bersaglio.bottom()), (0.0, tema::BARRA_ALTA));
+        // Il nome resta leggibile per le prove e per il lettore dello schermo.
+        h.get_by_label("Scansione 14-12-2026 10.30.pdf");
+        h.get_by_label("Rinomina il documento").click();
+        h.run_steps(2);
+        tocco(&mut h, egui::pos2(bersaglio.left() + 4.0, bersaglio.bottom() - 6.0));
+        h.get_by_label("Indietro").click();
+        h.run_steps(2);
+        h.get_by_label("Menu").click();
+        h.run_steps(2);
+        assert_eq!((h.state().titolo, h.state().indietro, h.state().azioni.clone()), (2, 1, vec![2]));
+    }
+
+    /// La matita c'è se ci sta dopo il nome, o se il nome è tagliato comunque; non c'è se sarebbe
+    /// lei a tagliare un nome che senza starebbe intero.
+    #[test]
+    fn la_matita_non_taglia_un_nome_che_ci_starebbe() {
+        assert!(con_la_matita(100.0, 166.0, 20.0));
+        assert!(con_la_matita(146.0, 166.0, 20.0));
+        assert!(!con_la_matita(151.6, 166.0, 20.0));
+        assert!(!con_la_matita(166.0, 166.0, 20.0));
+        assert!(con_la_matita(242.0, 166.0, 20.0));
+    }
+
+    /// Un titolo lungo che si tocca finisce coi puntini prima della matita, e la matita prima
+    /// delle azioni. Senza `titolo_toccabile` la matita non c'è e il titolo non si tocca.
+    #[test]
+    fn il_titolo_lungo_lascia_il_posto_alla_matita() {
+        let titolo = "Relazione del turno di notte del reparto di medicina con le consegne per il mattino";
+        let h = banco(|ui, _: &mut ()| _ = barra_del_documento(titolo).titolo_toccabile("Rinomina il documento").mostra(ui), ());
+        let disegnato = rettangolo_del_testo(&h, titolo).unwrap();
+        let matita = rettangolo_del_testo(&h, icone::EDIT).unwrap();
+        assert!(disegnato.right() <= matita.left() && matita.right() <= h.get_by_label("Annulla").rect().left(), "{disegnato:?} {matita:?}");
+        let h = banco(|ui, _: &mut ()| _ = barra_del_documento(titolo).mostra(ui), ());
+        assert!(rettangolo_del_testo(&h, icone::EDIT).is_none());
+        assert!(h.query_by_label("Rinomina il documento").is_none());
     }
 
     #[test]

@@ -85,9 +85,11 @@ enum VoceMenu {
     Informazioni,
     /// «Nascondi i dati personali»: il testo del documento, per l'IA (`pseudonimi`).
     NascondiDati,
+    /// «Elimina», in rosso in fondo: il file nel cestino, con la doppia domanda (14/12/2026).
+    Elimina,
 }
 
-const VOCI_MENU: [VoceMenu; 14] = [
+const VOCI_MENU: [VoceMenu; 15] = [
     VoceMenu::File(Comando::Salva),
     VoceMenu::File(Comando::SalvaCopia),
     VoceMenu::Rinomina,
@@ -102,6 +104,7 @@ const VOCI_MENU: [VoceMenu; 14] = [
     VoceMenu::Revisioni,
     VoceMenu::Informazioni,
     VoceMenu::NascondiDati,
+    VoceMenu::Elimina,
 ];
 
 /// Le voci del foglio «Inserisci»: (cosa, icona, nome).
@@ -305,7 +308,12 @@ impl TascabileApp {
             .azione(PulsanteIcona::new(icone::UNDO, ANNULLA).spento(!annulla))
             .azione(PulsanteIcona::new(icone::REDO, RIPETI).spento(!ripeti))
             .azione(PulsanteIcona::new(icone::MORE_VERT, MENU))
+            .titolo_toccabile(crate::rinomina::RINOMINA_IL_DOCUMENTO)
             .mostra(ui);
+        // Il titolo toccato: il foglio «Rinomina» col nome del file (14/12/2026).
+        if r.titolo {
+            self.rinomina_documento_aperto();
+        }
         match r.azione {
             Some(i @ (0 | 1)) => {
                 let id = if i == 0 { "edit.undo" } else { "edit.redo" };
@@ -508,6 +516,8 @@ impl TascabileApp {
             .voce(icone::INFO, "Informazioni sul documento")
             .separatore()
             .voce_spiegata(icone::VISIBILITY_OFF, crate::pseudonimi::NASCONDI, crate::pseudonimi::PER_L_IA)
+            .separatore()
+            .voce_rossa(icone::DELETE, crate::elimina::ELIMINA, crate::elimina::NEL_CESTINO)
             .mostra(ctx, pos2(zona.right() - MENU_DESTRA, zona.top() + MENU_SOTTO));
         let Some(scelta) = scelta else { return };
         self.menu_editor = false;
@@ -525,6 +535,7 @@ impl TascabileApp {
             Some(VoceMenu::Revisioni) => self.apri_revisioni(),
             Some(VoceMenu::Informazioni) => self.apri_informazioni(),
             Some(VoceMenu::NascondiDati) => self.pseudonimi_dal_word(),
+            Some(VoceMenu::Elimina) => self.elimina_documento_aperto(),
             None => {}
         }
     }

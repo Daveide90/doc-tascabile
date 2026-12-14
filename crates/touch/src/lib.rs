@@ -27,9 +27,10 @@ pub use campo::{
     azzera_il_testo, prendi_gesto_del_campo,
 };
 pub use controlli::{
-    Campione, GrigliaTabella, GruppoSegmentato, Passo, Tavolozza, Tinta, Verso, etichetta_sezione, fila_scorrevole, misura_tabella, titoletto,
+    Campione, FILTRI_DOPO, FILTRI_PRIMA, GrigliaTabella, GruppoSegmentato, Passo, Tavolozza, Tinta, Verso, etichetta_sezione, fila_di_filtri,
+    fila_scorrevole, misura_tabella, titoletto,
 };
-pub use dialogo::{AvvisoBreve, DURATA_AVVISO, DURATA_CON_AZIONE, Dialogo, RispostaDialogo};
+pub use dialogo::{ATTESA_CONFERMA, Attesa, AvvisoBreve, DURATA_AVVISO, DURATA_CON_AZIONE, Dialogo, RispostaDialogo};
 pub use elenco::{Menu, RispostaVoce, SceltaMenu, Scheda, SchedaCartella, Tipo, Voce, premuto};
 pub use foglio::FoglioDalFondo;
 pub use lingua::{Lingua, t};

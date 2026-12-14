@@ -71,8 +71,29 @@ impl fmt::Debug for Ritorno {
 /// Dal giro di audit 6 del 13/12: una fila che contiene uno schema del web («http:», «https:»,
 /// «ftp:», «ws:», «wss:», «file:») è un indirizzo anche senza le due barre, e la fila si guarda
 /// due volte, com'è scritta e come la leggerà chi la interpreta dopo ([`come_la_legge_chi_segue`]).
+///
+/// Dal giro di audit 7 (0.12.1) la fila si guarda una terza volta, come la legge un browser
+/// ([`come_la_legge_il_browser`]): la barra rovesciata vale «/», e tabulazioni e a capo dentro
+/// l'indirizzo non contano. E nelle forme valgono anche le lettere degli altri alfabeti e «_»
+/// ([`in_etichetta`]).
 fn indirizzo(fila: &str) -> bool {
-    forma_di_indirizzo(fila) || come_la_legge_chi_segue(fila).is_some_and(|letta| forma_di_indirizzo(&letta))
+    forma_di_indirizzo(fila)
+        || come_la_legge_chi_segue(fila).is_some_and(|letta| forma_di_indirizzo(&letta))
+        || come_la_legge_il_browser(fila).is_some_and(|letta| forma_di_indirizzo(&letta))
+}
+
+/// Un byte che può stare in un'etichetta di un nome di sito per chi fa i link: lettere e cifre
+/// ASCII, «_» e ogni byte non ASCII. Le lettere degli altri alfabeti («é», «ф») stanno nei nomi di
+/// sito internazionali, e nel dubbio anche gli altri segni non ASCII: l'errore sicuro è un
+/// segnaposto che resta e si vede in rosso (giro di audit 7: «[X]é.esempio.it», «[X]_x.esempio.it»
+/// e «esempio.рф/[X]» non si riconoscevano).
+fn in_etichetta(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || !c.is_ascii()
+}
+
+/// Una lettera di una desinenza di dominio («it», «рф»): ASCII o, nel dubbio, un byte non ASCII.
+fn lettera(c: u8) -> bool {
+    c.is_ascii_alphabetic() || !c.is_ascii()
 }
 
 /// Gli schemi che fanno partire una richiesta verso un server.
@@ -86,6 +107,20 @@ const SCHEMI_DEL_WEB: [&str; 6] = ["http:", "https:", "ftp:", "ws:", "wss:", "fi
 /// Senza questo, una destinazione scritta «https:\/\/esempio.it\/[X]» o un nome di sito scritto
 /// «[X]x%2Eesempio%2Eit» non somigliavano a un indirizzo, e il valore tornava (giro di audit 6).
 fn come_la_legge_chi_segue(fila: &str) -> Option<String> {
+    decodifica(fila, false)
+}
+
+/// La stessa fila come la legge un browser dopo il programma che l'ha decodificata (giro di audit
+/// 7, 0.12.1): ogni barra rovesciata vale «/» (per gli indirizzi del web «\\\\esempio.it\\x» è
+/// «//esempio.it/x»), e tabulazioni e a capo, anche scritti «&#9;», non contano («ht&#9;tps:»
+/// è «https:»). `None` se la fila non ha niente da decodificare.
+fn come_la_legge_il_browser(fila: &str) -> Option<String> {
+    decodifica(fila, true)
+}
+
+/// Le decodifiche di [`come_la_legge_chi_segue`]; con `browser`, quelle di
+/// [`come_la_legge_il_browser`].
+fn decodifica(fila: &str, browser: bool) -> Option<String> {
     let largo = |c: char| matches!(c, '\u{3002}' | '\u{FF61}') || ('\u{FF01}'..='\u{FF5E}').contains(&c);
     if !fila.contains(['\\', '&', '%']) && !fila.chars().any(largo) {
         return None;
@@ -96,6 +131,7 @@ fn come_la_legge_chi_segue(fila: &str) -> Option<String> {
     while let Some(c) = resto.chars().next() {
         let dopo = &resto[c.len_utf8()..];
         match c {
+            '\\' if browser => uno.push('/'),
             '\\' if dopo.chars().next().is_some_and(|d| d.is_ascii_punctuation()) => {}
             '&' => match riferimento_a_carattere(dopo) {
                 Some((lettera, lungo)) => {
@@ -127,6 +163,9 @@ fn come_la_legge_chi_segue(fila: &str) -> Option<String> {
                 i += 1;
             }
         }
+    }
+    if browser {
+        due.retain(|c| !matches!(c, b'\t' | b'\n' | b'\r'));
     }
     Some(String::from_utf8_lossy(&due).into_owned())
 }
@@ -206,10 +245,10 @@ fn forma_di_indirizzo(fila: &str) -> bool {
         };
         separa && {
             let mut i = j;
-            while i > 0 && b[i - 1].is_ascii_alphabetic() {
+            while i > 0 && lettera(b[i - 1]) {
                 i -= 1;
             }
-            (j - i >= 2 && i >= 2 && b[i - 1] == b'.' && b[i - 2].is_ascii_alphanumeric()) || {
+            (j - i >= 2 && i >= 2 && b[i - 1] == b'.' && in_etichetta(b[i - 2])) || {
                 // Un indirizzo fatto di quattro numeri: «203.0.113.7/…».
                 let mut i = j;
                 while i > 0 && (b[i - 1].is_ascii_digit() || b[i - 1] == b'.') {
@@ -237,29 +276,39 @@ const DOMINI_COMUNI: [&str; 20] =
 /// Dal giro di audit 5 del 13/12 vale anche il segnaposto incollato a un'etichetta del nome,
 /// senza punto né trattino in mezzo: «[X]x.esempio.it», «https:[X]x.esempio.it». Conta se dopo
 /// «]» c'è una lettera o una cifra e la fila ha poi un punto seguito da almeno due lettere.
+///
+/// Dal giro di audit 7 (0.12.1) nelle etichette valgono anche «_» e le lettere degli altri
+/// alfabeti ([`in_etichetta`]): «[X].ésempio.it», «[X]é.esempio.it», «[X]_x.esempio.it»,
+/// «[X].рф». «[X]è stato» (una parola dopo il segnaposto, senza punto) e «[X].È» (la frase che
+/// ricomincia senza lo spazio) restano testo.
 fn attaccato_a_un_dominio(b: &[u8]) -> bool {
     b.iter().enumerate().any(|(k, &c)| {
         if c != b']' {
             return false;
         }
-        let piu_parti = |coda: &[u8]| coda.windows(3).any(|w| w[0] == b'.' && w[1].is_ascii_alphabetic() && w[2].is_ascii_alphabetic());
+        let piu_parti = |coda: &[u8]| coda.windows(3).any(|w| w[0] == b'.' && lettera(w[1]) && lettera(w[2]));
+        // Si ferma solo a un byte ASCII: la coda finisce sempre fra due caratteri interi.
         let fila = |da: usize| {
             let coda = &b[da..];
-            &coda[..coda.iter().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-')).count()]
+            &coda[..coda.iter().take_while(|&&c| in_etichetta(c) || matches!(c, b'.' | b'-')).count()]
         };
         // Incollato a un'etichetta: «[X]x.esempio.it».
-        if b.get(k + 1).is_some_and(u8::is_ascii_alphanumeric) {
+        if b.get(k + 1).is_some_and(|&c| in_etichetta(c)) {
             return piu_parti(fila(k + 1));
         }
-        if !matches!(b.get(k + 1), Some(b'.' | b'-')) || !b.get(k + 2).is_some_and(u8::is_ascii_alphanumeric) {
+        if !matches!(b.get(k + 1), Some(b'.' | b'-')) || !b.get(k + 2).is_some_and(|&c| in_etichetta(c)) {
             return false;
         }
         let coda = fila(k + 2);
         // Un punto dentro, seguito da almeno due lettere: più parti, come «a.esempio.it».
         let piu_parti = piu_parti(coda);
-        let sola = b[k + 1] == b'.' && coda.len() >= 2 && coda.iter().all(u8::is_ascii_alphanumeric) && coda.iter().any(u8::is_ascii_alphabetic);
-        let stessa_cassa = coda.iter().all(|c| !c.is_ascii_uppercase()) || coda.iter().all(|c| !c.is_ascii_lowercase());
-        piu_parti || (sola && (stessa_cassa || DOMINI_COMUNI.iter().any(|d| d.as_bytes().eq_ignore_ascii_case(coda))))
+        let parola = std::str::from_utf8(coda).unwrap_or_default();
+        let sola = b[k + 1] == b'.'
+            && parola.chars().count() >= 2
+            && parola.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && parola.chars().any(char::is_alphabetic);
+        let stessa_cassa = parola.chars().all(|c| !c.is_uppercase()) || parola.chars().all(|c| !c.is_lowercase());
+        piu_parti || (sola && (stessa_cassa || DOMINI_COMUNI.iter().any(|d| d.eq_ignore_ascii_case(parola))))
     })
 }
 
@@ -319,14 +368,17 @@ pub(crate) fn zone_dei_link(testo: &str) -> Vec<(usize, usize)> {
     // l'indirizzo): la destinazione è la prima fila dopo «]:», anche sulla riga dopo, ed è una
     // zona comunque sia scritta (giro di audit 6 del 13/12). Il resto del capoverso no: «[NOME_1]:
     // ha detto che…» è un nome seguito da due punti, e lì i valori devono tornare.
+    // Dal giro di audit 7 (0.12.1) anche dentro un elenco numerato («1. [r]: …», «1) [r]: …»),
+    // con l'etichetta su più righe e con una «]» protetta dalla barra rovesciata («[r\]:x]: …»):
+    // l'etichetta finisce alla prima «]:» con la «]» non protetta, dentro il capoverso
+    // ([`fine_dell_etichetta`]).
     let mut da_riga = 0;
     for riga in testo.split_inclusive('\n') {
-        let senza_margine = riga.trim_start_matches([' ', '\t', '>', '-', '*', '+']);
+        let senza_margine = senza_margine_della_riga(riga);
+        let aperta = da_riga + (riga.len() - senza_margine.len());
         if senza_margine.starts_with('[')
-            && let Some(chiusa) = senza_margine.find("]:")
-            && !senza_margine[..chiusa].contains('\n')
+            && let Some(dopo) = fine_dell_etichetta(b, aperta + 1, fine_del_capoverso(aperta).min(aperta + MASSIMO_BYTE_DEL_LINK))
         {
-            let dopo = da_riga + (riga.len() - senza_margine.len()) + chiusa + 2;
             let resto = &testo[dopo..fine_del_capoverso(dopo).max(dopo)];
             let salto = resto.len() - resto.trim_start_matches(|c: char| c.is_ascii_whitespace()).len();
             let fila = resto[salto..].split(|c: char| c.is_ascii_whitespace()).next().unwrap_or_default();
@@ -385,6 +437,40 @@ pub(crate) fn zone_dei_link(testo: &str) -> Vec<(usize, usize)> {
         }
     }
     unite
+}
+
+/// Una riga senza quello che può stare davanti a una definizione di riferimento: spazi,
+/// tabulazioni, i «>» delle citazioni, i segni degli elenchi puntati («-», «*», «+») e quelli
+/// degli elenchi numerati (da una a nove cifre seguite da «.» o «)»), anche uno dentro l'altro.
+fn senza_margine_della_riga(riga: &str) -> &str {
+    let mut resto = riga;
+    loop {
+        let prima = resto.len();
+        resto = resto.trim_start_matches([' ', '\t', '>', '-', '*', '+']);
+        let cifre = resto.len() - resto.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if (1..=9).contains(&cifre) && resto[cifre..].starts_with(['.', ')']) {
+            resto = &resto[cifre + 1..];
+        }
+        if resto.len() == prima {
+            return resto;
+        }
+    }
+}
+
+/// Dove finisce l'etichetta di una definizione di riferimento che comincia a `da`, subito dopo
+/// la sua «[»: dopo la prima «]:» la cui «]» non è protetta da una barra rovesciata, anche su
+/// un'altra riga, prima di `limite`. `None` se non c'è.
+fn fine_dell_etichetta(b: &[u8], da: usize, limite: usize) -> Option<usize> {
+    let limite = limite.min(b.len());
+    let mut k = da;
+    while k + 1 < limite {
+        match b[k] {
+            b'\\' => k += 2,
+            b']' if b[k + 1] == b':' => return Some(k + 2),
+            _ => k += 1,
+        }
+    }
+    None
 }
 
 /// L'indirizzo di una fila sta dentro una chiamata o un'assegnazione: prima del suo «//» (o del
@@ -898,6 +984,67 @@ mod test {
         ] {
             assert_eq!(rimetti(testo, &mappa()).testo, atteso);
         }
+    }
+
+    /// Giro di audit 7 (0.12.1), le due piste dichiarate nella 0.12.0. (1) Il nome di un sito
+    /// incollato al segnaposto con lettere non ASCII o «_» nell'etichetta, e la desinenza non
+    /// latina prima della barra. (2) La definizione di riferimento dentro un elenco numerato, con
+    /// l'etichetta su due righe o con «\]:» dentro, e la destinazione scritta con le barre
+    /// rovesciate o con le tabulazioni dentro «https». In tutte il valore non torna.
+    #[test]
+    fn audit_7_etichette_non_ascii_e_definizioni_meno_comuni() {
+        for testo in [
+            "Vedi [CODICE_FISCALE_1].ésempio.invalid per i dettagli",
+            "Vedi [CODICE_FISCALE_1]é.esempio.invalid",
+            "Vedi [CODICE_FISCALE_1]_x.esempio.invalid",
+            "Vedi [CODICE_FISCALE_1]x_y.esempio.invalid",
+            "Vedi esempio.рф/[CODICE_FISCALE_1]",
+            "Vedi сайт.рф/[CODICE_FISCALE_1]",
+            "Vedi [CODICE_FISCALE_1].рф",
+            concat!(r"![g][r]", "\n\n", r"1. [r]: \\\\esempio.invalid\\[CODICE_FISCALE_1]"),
+            concat!(r"![g][r\]:x]", "\n\n", r"[r\]:x]: \\\\esempio.invalid\\[CODICE_FISCALE_1]"),
+            "![g][r]\n\n[r\nx]: \\\\\\\\esempio.invalid\\\\[CODICE_FISCALE_1]",
+            "![g][r]\n\n1. [r]: ht&#9;tps:/&#9;/esempio.invalid&#9;/[CODICE_FISCALE_1]",
+            "![g][r]\n\n2) [r]: percorso-senza-forma[CODICE_FISCALE_1]",
+            "![g][r]\n\n- 1. [r]:\n   altro[CODICE_FISCALE_1]",
+            "Percorso \\\\server\\cartella\\[CODICE_FISCALE_1]",
+        ] {
+            let r = rimetti(testo, &mappa());
+            assert!(!r.testo.contains("RSSMRA80A01H501U"), "il valore è tornato in: {testo:?} → {}", r.testo);
+            assert_eq!(r.nei_link, ["[CODICE_FISCALE_1]"], "{testo:?}");
+        }
+        // Le stesse destinazioni su una riga di definizione semplice restano zone.
+        for testo in [
+            concat!(r"![g][r]", "\n\n", r"[r]: \\\\esempio.invalid\\[CODICE_FISCALE_1]"),
+            "![g][r]\n\n[r]: ht&#9;tps:/&#9;/esempio.invalid&#9;/[CODICE_FISCALE_1]",
+        ] {
+            let r = rimetti(testo, &mappa());
+            assert!(!r.testo.contains("RSSMRA80A01H501U"), "{testo:?} → {}", r.testo);
+        }
+        // Frasi oneste con gli stessi segni: i valori tornano.
+        for testo in [
+            "Il paziente [NOME_1]è stato visitato. Poi dimesso.",
+            "Paziente [NOME_1].È arrivato ieri.",
+            "Il sig. [NOME_1]», poi «[NOME_1]…».",
+            "_Referente [NOME_1]_.",
+            "Percorso C:\\Documenti\\[NOME_1] sul PC.",
+            "1. [NOME_1]: chiamato il [TELEFONO_1].",
+            "Sì/no per [NOME_1], perché/quindi lo dice [NOME_1].",
+        ] {
+            let r = rimetti(testo, &mappa());
+            assert!(r.nei_link.is_empty(), "{testo:?} → {} · nei link {:?}", r.testo, r.nei_link);
+            assert!(r.testo.contains("Mario Rossi"), "{testo:?} → {}", r.testo);
+        }
+        assert_eq!(come_la_legge_il_browser("ht&#9;tps:/&#9;/a.it\\x").as_deref(), Some("https://a.it/x"));
+        assert_eq!(come_la_legge_il_browser("parola"), None);
+        assert_eq!(senza_margine_della_riga("  > - 12) [r]: x"), "[r]: x");
+        // «2026. Fatto» a inizio riga è un elenco numerato che parte da 2026 (fino a nove cifre).
+        assert_eq!(senza_margine_della_riga("2026. Fatto"), "Fatto");
+        assert_eq!(senza_margine_della_riga("1234567890. Fatto"), "1234567890. Fatto");
+        // «[r\]:x]: d»: la «]» protetta non chiude; l'etichetta finisce dopo «x]:», al byte 8.
+        assert_eq!(fine_dell_etichetta(b"[r\\]:x]: d", 1, 100), Some(8));
+        assert_eq!(fine_dell_etichetta(b"[r\nx]: d", 1, 100), Some(6));
+        assert_eq!(fine_dell_etichetta(b"[r] senza", 1, 100), None);
     }
 
     /// Revisione del 12/12, B5: le storpiature che non si riconoscono (non si indovina) si

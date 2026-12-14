@@ -31,6 +31,9 @@ use tascabile_touch::t;
 
 /// Il titolo del foglio, la voce dei menu.
 pub(crate) const RINOMINA: &str = home::RINOMINA;
+/// Il titolo dei documenti aperti che si tocca per rinominarli (14/12/2026), per l'accessibilità
+/// e le prove.
+pub(crate) const RINOMINA_IL_DOCUMENTO: &str = "Rinomina il documento";
 /// Il testo grigio del campo vuoto.
 pub(crate) const NOME_NUOVO: &str = "Nome del file";
 /// «Fatto» del foglio.
@@ -148,21 +151,24 @@ impl TascabileApp {
         }
     }
 
-    /// «Rinomina» dal menu dell'Editor: il file del documento aperto. Un documento nuovo, mai
-    /// salvato, non ha ancora un file: lo dice.
+    /// «Rinomina» dal menu di un documento aperto, o il suo titolo toccato (14/12/2026: Editor,
+    /// lettore dei PDF e delle scansioni, Slide, fogli di calcolo): il foglio col nome del suo
+    /// file. Un documento nuovo, mai salvato, non ha ancora un file: lo dice; uno arrivato da
+    /// un'altra app lo dice `apri_rinomina`. Un PDF che si sta salvando aspetta: il salvataggio
+    /// scrive sul file col nome di adesso, e col nome nuovo il file vecchio tornerebbe.
     pub(crate) fn rinomina_documento_aperto(&mut self) {
-        let Some(e) = self.editor() else { return };
-        let nome = e.nome.clone();
-        match &e.origine {
-            Origine::File(p) => {
-                let chiave = p.to_string_lossy().into_owned();
-                self.apri_rinomina(&chiave, &nome);
-            }
-            Origine::Uri { uri, .. } => {
-                let uri = uri.clone();
-                self.apri_rinomina(&uri, &nome);
-            }
-            _ => {
+        let Some((chiave, nome)) = self.file_dell_aperto() else { return };
+        // Il campo di un modulo che si sta scrivendo va al motore prima, come per «Salvare le
+        // modifiche?»: il foglio prende la tastiera, e il testo scritto non resta in sospeso.
+        self.conferma_scrittura_pdf(true);
+        if self.pdf.as_ref().is_some_and(|p| p.motore.scrive()) {
+            diagnosi("rinomina: il pdf si sta salvando, si aspetta");
+            self.avviso_breve.avvisa(crate::elimina::STA_SALVANDO);
+            return;
+        }
+        match chiave {
+            Some(chiave) => self.apri_rinomina(&chiave, &nome),
+            None => {
                 diagnosi("rinomina: documento mai salvato");
                 self.avviso_breve.avvisa("Questo documento non è ancora un file: salvalo, e il nome sarà il tuo.");
             }
@@ -265,6 +271,21 @@ impl TascabileApp {
             p.chiave = nuova.clone();
             p.nome = nome.clone();
             diagnosi("rinomina: anche il PDF aperto");
+        }
+        // Dal 14/12/2026 si rinominano anche le Slide e i fogli di calcolo aperti, dal titolo.
+        if let Some(s) = self.slide.as_mut()
+            && s.chiave.as_deref() == Some(vecchia.as_str())
+        {
+            s.chiave = nuova.clone();
+            s.cambia_nome(nome.clone());
+            diagnosi("rinomina: anche le slide aperte");
+        }
+        if let Some(f) = self.foglio.as_mut()
+            && f.chiave.as_deref() == Some(vecchia.as_str())
+        {
+            f.chiave = nuova.clone();
+            f.nome = nome.clone();
+            diagnosi("rinomina: anche il foglio di calcolo aperto");
         }
         timestamp
     }

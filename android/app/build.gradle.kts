@@ -23,8 +23,8 @@ android {
         minSdk = 30
         targetSdk = 35
         // versionName uguale alla versione del workspace (Cargo.toml): lo controlla app/tests/versione.rs.
-        versionCode = 41
-        versionName = "0.12.0"
+        versionCode = 42
+        versionName = "0.12.1"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 

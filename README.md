@@ -4,7 +4,7 @@
 
 The office in your pocket: documents, PDFs, slides and spreadsheets on the phone, offline. · L'ufficio in tasca: documenti, PDF, slide e fogli di calcolo sul telefono, senza rete.
 
-Version 0.12.0 beta · Android 11 or later · not on Google Play: test builds are shared by hand.
+Version 0.12.1 beta · Android 11 or later · not on Google Play: test builds are shared by hand.
 
 <p align="center">
   <a href="https://github.com/Daveide90/doc-tascabile/releases/latest/download/DocTascabile.apk"><img src="docs/pulsante-download.svg" width="340" alt="Download APK · Scarica l'APK"></a>
@@ -42,7 +42,7 @@ Doc Tascabile opens, writes and signs documents on an Android phone, with contro
 | **Slides** | Read .pptx, .ppsx, .potx with thumbnails and notes. Present full screen: tap or volume keys to move, pen, black screen, slide grid. With HDMI or Miracast the slides go to the projector and the notes stay on the phone. PDF of the slides, with notes too. |
 | **Spreadsheets** | Read .xlsx, .xlsm, .xls, .xlsb, .ods, .csv, .tsv: grid, sheets, frozen rows and columns, zoom. Values are those saved in the file, without recalculation. Read only. |
 | **Timestamp** | Optional proof that a saved file existed at a given moment, made with OpenTimestamps and saved next to the file as `.ots`. |
-| **Files and archives** | A «Files» section with the phone's folders and every kind of file, sorted by last use, name, size or type and filtered by type; what the app does not read opens in another app, read-only. Open, rename, move, copy, duplicate, compress, share and delete, also several files at once. Nothing ever replaces a file that is already there, and the app's own trash keeps deleted files for 30 days. Look inside .zip, .tar, .tar.gz and .gz archives and extract them; create .zip files. |
+| **Files and archives** | A «Files» section with the phone's folders and every kind of file, sorted by last use, name, size or type and filtered by type; what the app does not read opens in another app, read-only. Open, rename, move, copy, duplicate, compress, share and delete, also several files at once; an open document is renamed by tapping its title. Nothing ever replaces a file that is already there; every deletion asks twice, and the app's own trash keeps deleted files for 30 days. Look inside .zip, .tar, .tar.gz and .gz archives and extract them; create .zip files. |
 | **Hide personal data** | Before a text goes to an AI assistant: names, codes, contacts, address and date of birth become placeholders such as [NOME_1], after you have checked them one by one. The removed data stay on the phone for 7 days and can be put back into the assistant's answer. |
 | **Languages and theme** | Italian, English and Spanish: the app follows the phone's language (English for any other) or the one chosen in Settings; dates and new-document templates follow it too. Light or dark theme, or the same as the phone; document pages always stay white. |
 | **Safety nets** | App lock with fingerprint or PIN, fingerprint before placing the saved signature, private mode that blacks out screenshots and screen sharing, recovery of unsaved work after a crash. |

@@ -228,7 +228,13 @@ impl TascabileApp {
             n => tascabile_touch::tf!("Foglio di calcolo · {} fogli · sola lettura", n),
         };
         let r = ui
-            .scope_builder(UiBuilder::new().max_rect(barra), |ui| BarraAlta::nome_proprio(&nome).indietro(INDIETRO).sottotitolo(&sotto).mostra(ui))
+            .scope_builder(UiBuilder::new().max_rect(barra), |ui| {
+                BarraAlta::nome_proprio(&nome)
+                    .indietro(INDIETRO)
+                    .sottotitolo(&sotto)
+                    .titolo_toccabile(crate::rinomina::RINOMINA_IL_DOCUMENTO)
+                    .mostra(ui)
+            })
             .inner;
         let schede = f.cartella.schede.len() > 1;
         let fondo = if schede { zona.bottom() - ALTO_SCHEDE } else { zona.bottom() };
@@ -294,6 +300,10 @@ impl TascabileApp {
         }
         if chiudi {
             f.dettaglio = None;
+        }
+        // Il titolo toccato: il foglio «Rinomina» col nome del file (14/12/2026).
+        if r.titolo {
+            self.rinomina_documento_aperto();
         }
         if r.indietro {
             self.esci_dal_foglio();

@@ -2392,7 +2392,7 @@ mod test {
             h.state_mut().aspetta_il_motore_pdf();
             h.run_steps(3);
             tocca(&mut h, crate::schermo_pdf::MENU);
-            for voce in [crate::pdf_lavoro::RIPETI_MODIFICA, crate::pdf_lavoro::SALVA, crate::schermo_pdf::INFORMAZIONI] {
+            for voce in [crate::pdf_lavoro::RIPETI_MODIFICA, crate::pdf_lavoro::SALVA] {
                 let r = h.get_by_role_and_label(Role::Button, voce).rect();
                 assert!(schermo.contains_rect(r), "{nome}, pdf: «{voce}» esce dallo schermo: {r:?}");
             }

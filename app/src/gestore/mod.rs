@@ -25,15 +25,14 @@ use std::time::{Duration, SystemTime};
 
 use eframe::egui::{self, Frame, Margin, Rect, RichText, ScrollArea, Ui, Vec2};
 use tascabile_files::{
-    Chiave, ContoFile, GIORNI_NEL_CESTINO, Genere, Ordine, Recente, Scorciatoia, Tipo, Voce, elenca, elenca_tutto, genere_da_nome, nome_contiene,
-    ordina_con, scorciatoie, tipo_da_nome,
+    Chiave, ContoFile, Genere, Ordine, Recente, Scorciatoia, Tipo, Voce, elenca, elenca_tutto, genere_da_nome, nome_contiene, ordina_con,
+    scorciatoie, tipo_da_nome,
 };
 use tascabile_platform::diagnosi;
 use tascabile_touch::tema::{self, Carattere};
-use tascabile_touch::{
-    BarraAlta, BarraContesto, CampoTesto, Chip, Dialogo, FoglioDalFondo, Menu, Peso, PulsanteIcona, RispostaDialogo, SceltaMenu, Scheda, icone, t,
-};
+use tascabile_touch::{BarraAlta, BarraContesto, CampoTesto, Chip, FoglioDalFondo, Menu, PulsanteIcona, SceltaMenu, Scheda, icone, t};
 
+use crate::elimina::DomandaElimina;
 use crate::home::{
     Azione, Contesto, RINOMINA, con_margini, e_uri, etichetta_menu_file, misura, nome_della_cartella, riquadro_accesso, secondi, si_apre,
     tipo_del_genere,
@@ -207,8 +206,8 @@ const DETTAGLIO_CARTELLA: &str = "Cartella";
 const DETTAGLIO_MISURA: &str = "Misura";
 const DETTAGLIO_MODIFICATO: &str = "Modificato";
 const DETTAGLIO_TIPO: &str = "Tipo";
-/// Il pulsante che conferma l'eliminazione (nel cestino).
-pub(crate) const ELIMINA: &str = "Elimina";
+/// La voce dei menu e il pulsante della prima domanda prima di eliminare (nel cestino).
+pub(crate) const ELIMINA: &str = crate::elimina::ELIMINA;
 
 /// L'etichetta del pulsante del menu di una cartella, per l'accessibilità e le prove.
 pub fn etichetta_menu_cartella(nome: &str) -> String {
@@ -334,12 +333,13 @@ fn nome_dell_archivio(percorso: &Path, cartella: bool) -> String {
 }
 
 /// Una domanda prima di un'operazione che toglie qualcosa.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Conferma {
-    /// Nel cestino: le voci, e il nome se è una sola (la domanda lo dice). Se fra le voci c'è una
-    /// cartella, quanti file ci sono in tutto e quanto pesano (revisione del 12/12, M3: una
-    /// cartella con dentro solo file che la sezione non mostra sembrava vuota).
-    Elimina { voci: Vec<PathBuf>, nome: Option<String>, conto: Option<ContoFile> },
+    /// Nel cestino, con la doppia domanda (`elimina`, 14/12/2026): le voci, e il nome se è una
+    /// sola (le domande lo dicono). Se fra le voci c'è una cartella, quanti file ci sono in tutto
+    /// e quanto pesano (revisione del 12/12, M3: una cartella con dentro solo file che la sezione
+    /// non mostra sembrava vuota).
+    Elimina(DomandaElimina),
 }
 
 /// Fin dove si contano i file prima di eliminare una cartella: il conto gira sul thread dello
@@ -351,12 +351,12 @@ impl Conferma {
     /// se c'è una cartella.
     fn elimina(voci: Vec<PathBuf>, nome: Option<String>) -> Conferma {
         let conto = voci.iter().any(|v| v.is_dir()).then(|| tascabile_files::conta_i_file(&voci, FILE_DA_CONTARE));
-        Conferma::Elimina { voci, nome, conto }
+        Conferma::Elimina(DomandaElimina::nuova(voci, nome, conto, false))
     }
 }
 
 /// La riga della domanda col conto dei file: «In tutto 300 file, 1,2 GB.».
-fn frase_del_conto(conto: &ContoFile) -> String {
+pub(crate) fn frase_del_conto(conto: &ContoFile) -> String {
     match conto {
         // Fermato al tetto dei file o a quello delle cartelle: quelli contati sono un minimo.
         ContoFile { oltre: true, file, byte } => tascabile_touch::tf!("Almeno {} file, {}: sono troppi per contarli tutti.", file, misura(*byte)),
@@ -920,7 +920,7 @@ impl Gestore {
             return None;
         }
         match conferma {
-            Conferma::Elimina { voci, .. } => Some(Azione::Lavoro(Lavoro::Butta { voci })),
+            Conferma::Elimina(d) => Some(Azione::Lavoro(Lavoro::Butta { voci: d.voci })),
         }
     }
 
@@ -1135,30 +1135,13 @@ impl Gestore {
         }
     }
 
-    /// La domanda prima di eliminare: «Eliminare «Verbale.docx»?» col nome, o quante voci; il
-    /// cestino le tiene per 30 giorni. Un tocco fuori vale Annulla.
+    /// La doppia domanda prima di eliminare (`elimina`): «Eliminare «Verbale.docx»?» col nome, o
+    /// quante voci, e il cestino che le tiene per 30 giorni; poi «Confermi l'eliminazione?», con
+    /// «Conferma» grigio per due secondi. Un tocco fuori vale Annulla, a tutti e due i passi.
     fn mostra_conferma(&mut self, ctx: &egui::Context) -> Option<Azione> {
-        let Conferma::Elimina { voci, nome, conto } = self.conferma.as_ref()?;
-        // I nomi dei file veri come quelli delle voci di un archivio: senza a capo né caratteri
-        // che girano il verso, accorciati se lunghi (revisione del 12/12, D3).
-        let titolo = match nome {
-            Some(nome) => tascabile_touch::tf!("Eliminare «{}»?", archivio::nome_da_mostrare(nome)),
-            None => tascabile_touch::tf!("Eliminare {} elementi?", voci.len()),
-        };
-        let mut testo = if voci.len() == 1 {
-            tascabile_touch::tf!("Va nel cestino di Tascabile: per {} giorni si può ripristinare.", GIORNI_NEL_CESTINO)
-        } else {
-            tascabile_touch::tf!("Vanno nel cestino di Tascabile: per {} giorni si possono ripristinare.", GIORNI_NEL_CESTINO)
-        };
-        if let Some(conto) = conto {
-            testo = format!("{}\n{testo}", frase_del_conto(conto));
-        }
-        let risposta = Dialogo::new(egui::Id::new("conferma_elimina"), &titolo)
-            .testo(&testo)
-            .pulsante(scegli_cartella::ANNULLA, Peso::Testo)
-            .pulsante(ELIMINA, Peso::Principale)
-            .mostra(ctx)?;
-        self.risposta_alla_conferma(risposta == RispostaDialogo::Pulsante(1))
+        let Conferma::Elimina(d) = self.conferma.as_mut()?;
+        let si = d.mostra(ctx)?;
+        self.risposta_alla_conferma(si)
     }
 
     /// Il foglio dei dettagli di un file o di una cartella: un'etichetta grigia e sotto il valore,
@@ -1279,22 +1262,22 @@ impl Gestore {
             });
         }
         ui.add_space(10.0);
-        con_margini(ui, tema::MARGINE_LARGO, |ui| {
+        // Le viste, l'ordine e il filtro su una riga sola che scorre col dito, con la sfumatura e
+        // la freccetta dove continua (richiesta dell'autore del 14/12/2026: su due righe «si
+        // mangiano molto schermo»). L'ordine e il filtro sono due pulsanti che dicono la scelta di
+        // adesso e aprono il loro menu sotto di sé, dentro lo schermo; quello del filtro è acceso
+        // se un filtro c'è. Un filo sottile separa le viste da loro.
+        ui.scope(|ui| {
             ui.spacing_mut().interact_size.y = tema::CHIP;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = tema::SPAZIO;
+            tascabile_touch::fila_di_filtri(ui, "filtri della cartella", tema::carta(), tema::MARGINE_LARGO, |ui| {
                 if ui.add(Chip::new(VISTA_CARTELLE).acceso(!tutti_insieme)).clicked() {
                     vista = Some(false);
                 }
                 if ui.add(Chip::new(VISTA_TUTTI).acceso(tutti_insieme)).clicked() {
                     vista = Some(true);
                 }
-            });
-            // L'ordine e il filtro: due pulsanti che dicono la scelta di adesso e aprono il loro
-            // menu sotto di sé, dentro lo schermo. Quello del filtro è acceso se un filtro c'è.
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = tema::SPAZIO;
+                let (filo, _) = ui.allocate_exact_size(egui::vec2(1.0, tema::CHIP - 12.0), egui::Sense::hover());
+                ui.painter().rect_filled(filo, 0.0, tema::filo());
                 let bordo = ui.ctx().content_rect().right() - tema::SPAZIO;
                 let sotto = |r: Rect| egui::pos2((r.left() + tema::MENU).min(bordo), r.bottom() + 4.0);
                 let verso = if ordine.inverso { icone::ARROW_UPWARD } else { icone::SORT };
@@ -1474,15 +1457,21 @@ impl Gestore {
 }
 
 /// Il menu di un file (di una cartella o fra quelli trovati dalla Home), se è aperto: Apri,
-/// Rinomina. La scelta come azione; il menu si chiude con una scelta o un tocco fuori.
+/// Rinomina e, sotto un filo, Elimina (14/12/2026, con la doppia domanda). La scelta come azione;
+/// il menu si chiude con una scelta o un tocco fuori.
 pub(crate) fn mostra_menu_file(ctx: &egui::Context, menu: &mut Option<(PathBuf, String, egui::Pos2)>) -> Option<Azione> {
     let (percorso, nome, angolo) = menu.clone()?;
-    let scelta =
-        Menu::new(egui::Id::new("menu_file")).primo(icone::FILE_OPEN, "Apri").voce(icone::DRIVE_FILE_RENAME_OUTLINE, RINOMINA).mostra(ctx, angolo)?;
+    let scelta = Menu::new(egui::Id::new("menu_file"))
+        .primo(icone::FILE_OPEN, "Apri")
+        .voce(icone::DRIVE_FILE_RENAME_OUTLINE, RINOMINA)
+        .separatore()
+        .voce(icone::DELETE, ELIMINA)
+        .mostra(ctx, angolo)?;
     *menu = None;
     match scelta {
         SceltaMenu::Voce(0) => Some(Azione::ApriFile { percorso, nome }),
         SceltaMenu::Voce(1) => Some(Azione::Rinomina { chiave: percorso.to_string_lossy().into_owned(), nome }),
+        SceltaMenu::Voce(2) => Some(Azione::Elimina { chiave: percorso.to_string_lossy().into_owned(), nome }),
         _ => None,
     }
 }
@@ -1767,7 +1756,8 @@ mod test {
     fn il_menu_elimina_chiede_conferma_col_nome_e_poi_butta_nel_cestino() {
         let (mut g, file, _) = sezione_con_un_file("menu-elimina");
         assert_eq!(g.scegli_voce(VoceMenu::Elimina, menu_di(&file)), None);
-        assert_eq!(g.conferma, Some(Conferma::Elimina { voci: vec![file.clone()], nome: Some("Verbale riunione.docx".into()), conto: None }));
+        let attesa = DomandaElimina::nuova(vec![file.clone()], Some("Verbale riunione.docx".into()), None, false);
+        assert_eq!(g.conferma, Some(Conferma::Elimina(attesa)));
         // «Annulla»: niente.
         assert_eq!(g.risposta_alla_conferma(false), None);
         assert!(g.conferma.is_none());

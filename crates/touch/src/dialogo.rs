@@ -8,6 +8,32 @@ use crate::elenco::Scheda;
 use crate::pulsanti::{Peso, Pulsante};
 use crate::tema::{self, Carattere};
 
+/// Quanto resta grigio il pulsante che conferma un'eliminazione, in secondi: il tempo di leggere
+/// che cosa si conferma e che i file vanno nel cestino (richiesta dell'autore del 14/12/2026).
+pub const ATTESA_CONFERMA: f64 = 2.0;
+
+/// Un'attesa che comincia la prima volta che si guarda (il primo frame in cui si vede il dialogo
+/// che la usa) e finisce dopo un certo numero di secondi, nel tempo di egui. Finché dura chiede a
+/// egui un frame per quando finisce: il pulsante si accende anche se nessuno tocca lo schermo.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Attesa {
+    /// Quando si è guardata la prima volta, nel tempo di egui.
+    dal: Option<f64>,
+}
+
+impl Attesa {
+    /// Vero se dalla prima volta che si è guardata sono passati `secondi`.
+    pub fn finita(&mut self, ctx: &Context, secondi: f64) -> bool {
+        let ora = ctx.input(|i| i.time);
+        let passato = ora - *self.dal.get_or_insert(ora);
+        if passato >= secondi {
+            return true;
+        }
+        ctx.request_repaint_after(Duration::from_secs_f64(secondi - passato));
+        false
+    }
+}
+
 /// La larghezza massima del dialogo, in dp.
 const LARGO: f32 = 360.0;
 /// Il margine interno del dialogo e la distanza minima dai bordi dello schermo.
@@ -31,7 +57,8 @@ pub struct Dialogo<'a> {
     id: Id,
     titolo: &'a str,
     testo: Option<&'a str>,
-    pulsanti: Vec<(&'a str, Peso)>,
+    /// Etichetta, peso e se è spento (grigio, non si tocca).
+    pulsanti: Vec<(&'a str, Peso, bool)>,
 }
 
 impl<'a> Dialogo<'a> {
@@ -45,8 +72,14 @@ impl<'a> Dialogo<'a> {
     }
 
     /// Un pulsante; stanno nell'ordine in cui si aggiungono, il principale di solito per ultimo.
-    pub fn pulsante(mut self, etichetta: &'a str, peso: Peso) -> Self {
-        self.pulsanti.push((crate::lingua::t(etichetta), peso));
+    pub fn pulsante(self, etichetta: &'a str, peso: Peso) -> Self {
+        self.pulsante_spento(etichetta, peso, false)
+    }
+
+    /// Un pulsante che, se `spento`, è grigio e non risponde ai tocchi: come «Conferma» della
+    /// seconda domanda prima di eliminare, nei primi [`ATTESA_CONFERMA`] secondi.
+    pub fn pulsante_spento(mut self, etichetta: &'a str, peso: Peso, spento: bool) -> Self {
+        self.pulsanti.push((crate::lingua::t(etichetta), peso, spento));
         self
     }
 
@@ -81,26 +114,29 @@ impl<'a> Dialogo<'a> {
                 dato = Some(contenuto(ui));
                 ui.add_space(8.0);
                 let font = Carattere::Grassetto.font(&ctx, 15.0);
-                let larghi: f32 =
-                    self.pulsanti.iter().map(|(t, _)| ui.painter().layout_no_wrap((*t).to_owned(), font.clone(), tema::blu()).size().x + 40.0).sum();
+                let larghi: f32 = self
+                    .pulsanti
+                    .iter()
+                    .map(|(t, _, _)| ui.painter().layout_no_wrap((*t).to_owned(), font.clone(), tema::blu()).size().x + 40.0)
+                    .sum();
                 let in_fila = larghi + tema::SPAZIO * self.pulsanti.len().saturating_sub(1) as f32 <= interno;
                 if in_fila {
                     // Alta quanto un pulsante: una fila da destra centrata prenderebbe tutta
                     // l'altezza del dialogo del frame prima, che così non si accorcerebbe più
                     // (la password: «Password sbagliata» che se ne va).
                     ui.allocate_ui_with_layout(vec2(interno, tema::PULSANTE), Layout::right_to_left(Align::Center), |ui| {
-                        for (i, &(t, peso)) in self.pulsanti.iter().enumerate().rev() {
-                            if ui.add(Pulsante::new(t, peso)).clicked() {
+                        for (i, &(t, peso, spento)) in self.pulsanti.iter().enumerate().rev() {
+                            if ui.add(Pulsante::new(t, peso).spento(spento)).clicked() {
                                 scelta = Some(RispostaDialogo::Pulsante(i));
                             }
                         }
                     });
                 } else {
-                    for (i, &(t, peso)) in self.pulsanti.iter().enumerate() {
+                    for (i, &(t, peso, spento)) in self.pulsanti.iter().enumerate() {
                         if i > 0 {
                             ui.add_space(tema::SPAZIO);
                         }
-                        if ui.add(Pulsante::new(t, peso).larghezza(interno)).clicked() {
+                        if ui.add(Pulsante::new(t, peso).larghezza(interno).spento(spento)).clicked() {
                             scelta = Some(RispostaDialogo::Pulsante(i));
                         }
                     }
@@ -230,7 +266,7 @@ impl AvvisoBreve {
 #[cfg(test)]
 mod test {
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::*;
     use crate::prova::{SCHERMO, banco, colore_del_testo, famiglia_del_testo, rettangolo_del_testo, riempiti, tocco};
@@ -323,6 +359,54 @@ mod test {
         h.run_steps(2);
         tocco(&mut h, egui::pos2(20.0, 40.0));
         assert_eq!(h.state(), &vec![RispostaDialogo::Pulsante(1), RispostaDialogo::Fuori]);
+    }
+
+    /// Il pulsante spento è grigio e un tocco non risponde; l'attesa lo accende dopo i suoi
+    /// secondi anche senza tocchi, perché chiede lei il frame.
+    #[test]
+    fn il_pulsante_spento_aspetta_e_poi_si_accende() {
+        let mut h = Harness::builder().with_size(SCHERMO).with_step_dt(0.25).build_ui_state(
+            |ui, (attesa, risposte): &mut (Attesa, Vec<RispostaDialogo>)| {
+                let pronta = attesa.finita(ui.ctx(), ATTESA_CONFERMA);
+                let r = Dialogo::new(egui::Id::new("conferma"), "Confermi l'eliminazione?")
+                    .pulsante("Annulla", Peso::Testo)
+                    .pulsante_spento("Conferma", Peso::Principale, !pronta)
+                    .mostra(ui.ctx());
+                risposte.extend(r);
+            },
+            (Attesa::default(), Vec::new()),
+        );
+        tema::installa(&h.ctx);
+        h.run_steps(2);
+        let conferma = h.get_by_label("Conferma");
+        assert!(conferma.accesskit_node().is_disabled());
+        assert_eq!(colore_del_testo(&h, "Conferma"), Some(tema::spento()));
+        conferma.click();
+        h.run_steps(2);
+        assert!(h.state().1.is_empty(), "il pulsante grigio ha risposto");
+        // Due secondi dalla prima volta che si è visto: acceso, col suo colore, e risponde.
+        h.run_steps(6);
+        let conferma = h.get_by_label("Conferma");
+        assert!(!conferma.accesskit_node().is_disabled());
+        assert_eq!(colore_del_testo(&h, "Conferma"), Some(tema::foglio()));
+        conferma.click();
+        h.run_steps(2);
+        assert_eq!(h.state().1, vec![RispostaDialogo::Pulsante(1)]);
+    }
+
+    #[test]
+    fn l_attesa_finisce_dopo_i_suoi_secondi() {
+        let ctx = egui::Context::default();
+        let mut attesa = Attesa::default();
+        let mut passo = |ora: f64| {
+            let mut finita = false;
+            let mut fuori = ctx.run_ui(egui::RawInput { time: Some(ora), ..Default::default() }, |ui| finita = attesa.finita(ui.ctx(), 2.0));
+            fuori.textures_delta.clear();
+            finita
+        };
+        assert!(!passo(10.0));
+        assert!(!passo(11.5));
+        assert!(passo(12.0));
     }
 
     #[test]

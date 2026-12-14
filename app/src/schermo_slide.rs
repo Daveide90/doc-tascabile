@@ -141,6 +141,11 @@ impl SlideAperte {
     pub(crate) fn nome_del_file(&self) -> &str {
         &self.nome
     }
+
+    /// Il file è stato rinominato (dal titolo o dal menu): la barra alta dice il nome nuovo.
+    pub(crate) fn cambia_nome(&mut self, nome: String) {
+        self.nome = nome;
+    }
 }
 
 /// Il PDF delle slide che si prepara: l'esito dal thread, se ha le note, quando è cominciato.
@@ -429,7 +434,12 @@ impl TascabileApp {
         let sotto = tascabile_touch::tf!("Slide · {} slide", s.presentazione.slide());
         let r = ui
             .scope_builder(UiBuilder::new().max_rect(barra), |ui| {
-                BarraAlta::nome_proprio(&nome).indietro(INDIETRO).sottotitolo(&sotto).azione(PulsanteIcona::new(icone::MORE_VERT, MENU)).mostra(ui)
+                BarraAlta::nome_proprio(&nome)
+                    .indietro(INDIETRO)
+                    .sottotitolo(&sotto)
+                    .azione(PulsanteIcona::new(icone::MORE_VERT, MENU))
+                    .titolo_toccabile(crate::rinomina::RINOMINA_IL_DOCUMENTO)
+                    .mostra(ui)
             })
             .inner;
         if r.azione.is_some() {
@@ -451,12 +461,17 @@ impl TascabileApp {
             None => {}
         }
         self.mostra_menu_slide(ui.ctx(), zona);
+        // Il titolo toccato: il foglio «Rinomina» col nome del file (14/12/2026).
+        if r.titolo {
+            self.rinomina_documento_aperto();
+        }
         if r.indietro {
             self.esci_dalle_slide();
         }
     }
 
-    /// Il menu delle Slide: Presenta dall'inizio, Condividi, il timestamp, i due PDF.
+    /// Il menu delle Slide: Presenta dall'inizio, Condividi, Rinomina, Stampa, il timestamp, i due
+    /// PDF e, in fondo in rosso, Elimina (14/12/2026, con la doppia domanda).
     fn mostra_menu_slide(&mut self, ctx: &egui::Context, zona: Rect) {
         if !self.slide.as_ref().is_some_and(|s| s.menu) {
             return;
@@ -465,11 +480,14 @@ impl TascabileApp {
         let scelta = Menu::new(egui::Id::new("menu_slide"))
             .primo(icone::SLIDESHOW, PRESENTA_DALL_INIZIO)
             .voce(icone::SHARE, CONDIVIDI)
+            .voce(icone::DRIVE_FILE_RENAME_OUTLINE, crate::rinomina::RINOMINA)
             .voce(icone::PRINT, crate::schermo_pdf::STAMPA)
             .voce(icone::SCHEDULE, data)
             .separatore()
             .voce(icone::PICTURE_AS_PDF, ESPORTA_PDF)
             .voce(icone::NOTES, PDF_CON_NOTE)
+            .separatore()
+            .voce_rossa(icone::DELETE, crate::elimina::ELIMINA, crate::elimina::NEL_CESTINO)
             .mostra(ctx, pos2(zona.right() - MENU_DESTRA, zona.top() + MENU_SOTTO));
         let Some(scelta) = scelta else { return };
         if let Some(s) = self.slide.as_mut() {
@@ -478,10 +496,12 @@ impl TascabileApp {
         match scelta {
             SceltaMenu::Voce(0) => self.presenta(true),
             SceltaMenu::Voce(1) => self.condividi_presentazione(),
-            SceltaMenu::Voce(2) => self.prepara_pdf_slide(false, true),
-            SceltaMenu::Voce(3) => self.data_dal_menu(ctx),
-            SceltaMenu::Voce(4) => self.prepara_pdf_slide(false, false),
-            SceltaMenu::Voce(5) => self.prepara_pdf_slide(true, false),
+            SceltaMenu::Voce(2) => self.rinomina_documento_aperto(),
+            SceltaMenu::Voce(3) => self.prepara_pdf_slide(false, true),
+            SceltaMenu::Voce(4) => self.data_dal_menu(ctx),
+            SceltaMenu::Voce(5) => self.prepara_pdf_slide(false, false),
+            SceltaMenu::Voce(6) => self.prepara_pdf_slide(true, false),
+            SceltaMenu::Voce(7) => self.elimina_documento_aperto(),
             _ => {}
         }
     }

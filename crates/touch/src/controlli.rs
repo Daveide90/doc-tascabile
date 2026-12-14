@@ -231,6 +231,98 @@ pub fn fila_scorrevole<R>(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debu
     .inner
 }
 
+/// Quanto è larga la sfumatura ai bordi di una [`fila_di_filtri`] che continua.
+const SFUMA_FILTRI: f32 = 48.0;
+/// Il diametro del cerchio con la freccetta ai bordi di una [`fila_di_filtri`].
+const FRECCETTA: f32 = 28.0;
+/// Quanto scorre una [`fila_di_filtri`] con un tocco sulla freccetta: questa parte di quello che
+/// si vede.
+const SCORRE_COL_TOCCO: f32 = 0.7;
+/// Le etichette delle due freccette di una [`fila_di_filtri`], per l'accessibilità e le prove.
+pub const FILTRI_DOPO: &str = "Altri filtri";
+pub const FILTRI_PRIMA: &str = "Filtri precedenti";
+
+/// Una fila di filtri su una riga sola (i chip della sezione «File»: richiesta dell'autore del
+/// 14/12/2026, «si mangiano molto schermo, vanno a capo, rendili swippabili, e metti un segno che
+/// continuano»). Scorre in orizzontale col dito, senza barra di scorrimento, con `margine` prima
+/// del primo elemento e dopo l'ultimo e 8 dp fra gli elementi. Dove continua oltre un bordo,
+/// l'ultimo tratto sfuma nel colore `fondo` e sopra c'è un cerchio con la freccetta (‹ o ›): un
+/// tocco fa scorrere la fila di quasi quello che si vede. Restituisce quello che dà `contenuto`.
+pub fn fila_di_filtri<R>(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    fondo: Color32,
+    margine: f32,
+    contenuto: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    ui.scope(|ui| {
+        // La sfumatura di egui (mezza, 20 dp, sul fondo della Ui) no: c'è la nostra, ai due bordi.
+        ui.spacing_mut().scroll.fade.strength = 0.0;
+        let out = ScrollArea::horizontal()
+            .id_salt(id)
+            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+            .scroll_source(ScrollSource::ALL)
+            .show(ui, |ui| {
+                let r = ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = tema::SPAZIO;
+                    ui.add_space(margine);
+                    let fuori = contenuto(ui);
+                    ui.add_space((margine - tema::SPAZIO).max(0.0));
+                    fuori
+                });
+                (r.inner, r.response.rect)
+            });
+        let (fuori, fila) = out.inner;
+        // Quello che si vede della fila: largo quanto l'area che scorre, alto quanto la fila.
+        let vista = Rect::from_x_y_ranges(out.inner_rect.x_range(), fila.y_range());
+        let fatto = out.state.offset.x;
+        let massimo = (out.content_size.x - vista.width()).max(0.0);
+        let mut nuovo = None;
+        for (continua, destra) in [(fatto > 0.5, false), (massimo - fatto > 0.5, true)] {
+            if !continua {
+                continue;
+            }
+            let (da, a) = if destra { (vista.right() - SFUMA_FILTRI, vista.right()) } else { (vista.left(), vista.left() + SFUMA_FILTRI) };
+            let sfuma = Rect::from_x_y_ranges(da..=a, vista.y_range());
+            let (sinistro, destro) = if destra { (Color32::TRANSPARENT, fondo) } else { (fondo, Color32::TRANSPARENT) };
+            let mut mesh = Mesh::default();
+            for (punto, colore) in
+                [(sfuma.left_top(), sinistro), (sfuma.right_top(), destro), (sfuma.right_bottom(), destro), (sfuma.left_bottom(), sinistro)]
+            {
+                mesh.colored_vertex(punto, colore);
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            ui.painter().add(Shape::mesh(mesh));
+            let x = if destra { vista.right() - FRECCETTA / 2.0 - 2.0 } else { vista.left() + FRECCETTA / 2.0 + 2.0 };
+            let centro = pos2(x, vista.center().y);
+            // Il bersaglio dal bordo fin oltre il cerchio, alto almeno quanto il cerchio.
+            let largo = FRECCETTA + 12.0;
+            let (sx, dx) = if destra { (vista.right() - largo, vista.right()) } else { (vista.left(), vista.left() + largo) };
+            let alto = vista.height().max(FRECCETTA) / 2.0;
+            let bersaglio = Rect::from_x_y_ranges(sx..=dx, centro.y - alto..=centro.y + alto);
+            let r = ui.interact(bersaglio, ui.id().with(("freccetta della fila", destra)), Sense::click());
+            info(&r, true, None, crate::lingua::t(if destra { FILTRI_DOPO } else { FILTRI_PRIMA }));
+            let cerchio = if r.is_pointer_button_down_on() { tema::premuto() } else { fondo };
+            ui.painter().circle(centro, FRECCETTA / 2.0, cerchio, Stroke::new(1.0, tema::filo()));
+            let freccetta = if destra { icone::CHEVRON_RIGHT } else { icone::CHEVRON_LEFT };
+            ui.painter().text(centro, Align2::CENTER_CENTER, freccetta, Carattere::Icona.font(ui.ctx(), 20.0), tema::inchiostro());
+            if r.clicked() {
+                let passo = vista.width() * SCORRE_COL_TOCCO;
+                nuovo = Some(if destra { (fatto + passo).min(massimo) } else { (fatto - passo).max(0.0) });
+            }
+        }
+        if let Some(x) = nuovo {
+            let mut stato = out.state;
+            stato.offset.x = x;
+            stato.store(ui.ctx(), out.id);
+            ui.ctx().request_repaint();
+        }
+        fuori
+    })
+    .inner
+}
+
 /// Una tinta della [`Tavolozza`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tinta {
@@ -648,6 +740,78 @@ mod test {
         h.run_steps(2);
         assert_eq!(*h.state(), Some(2));
         assert_eq!(riempiti(&h, tema::blu_tenue()), vec![h.get_by_label("Titolo 2").rect()]);
+    }
+
+    /// Cinque filtri che in 412 dp non stanno: una riga sola che parte dal margine, sfumata a
+    /// destra con la freccetta; la freccetta la fa scorrere, e allora c'è anche quella a sinistra;
+    /// in fondo quella di destra se ne va. I chip si toccano come sempre.
+    #[test]
+    fn la_fila_di_filtri_scorre_e_dice_che_continua() {
+        const FILTRI: [&str; 5] = ["Con le cartelle", "Tutti i file", "Ultimo utilizzo", "Tutti i tipi", "Solo i preferiti"];
+        let mut h = banco(
+            |ui, scelto: &mut Option<usize>| {
+                ui.add_space(20.0);
+                fila_di_filtri(ui, "filtri", tema::carta(), 18.0, |ui| {
+                    for (i, nome) in FILTRI.into_iter().enumerate() {
+                        if ui.add(crate::pulsanti::Chip::new(nome).acceso(*scelto == Some(i))).clicked() {
+                            *scelto = Some(i);
+                        }
+                    }
+                });
+            },
+            None,
+        );
+        let primo = h.get_by_label("Con le cartelle").rect();
+        assert!((primo.left() - 18.0).abs() < 0.5, "{primo:?}");
+        assert_eq!(primo.center().y, h.get_by_label("Solo i preferiti").rect().center().y, "una riga sola");
+        assert!(h.get_by_label("Solo i preferiti").rect().right() > SCHERMO.x, "dovrebbe uscire dallo schermo");
+        let destra = h.get_by_label(FILTRI_DOPO).rect();
+        assert!(destra.right() <= SCHERMO.x && destra.right() > SCHERMO.x - 50.0, "{destra:?}");
+        assert!(h.query_by_label(FILTRI_PRIMA).is_none());
+        assert_eq!(colore_del_testo(&h, icone::CHEVRON_RIGHT), Some(tema::inchiostro()));
+        assert_eq!(forme(&h).iter().filter(|s| matches!(s, egui::Shape::Mesh(_))).count(), 1);
+        // Un tocco sulla freccetta: la fila scorre, e ora continua anche a sinistra.
+        h.get_by_label(FILTRI_DOPO).click();
+        h.run_steps(2);
+        let dopo = h.get_by_label("Con le cartelle").rect();
+        assert!(dopo.left() < primo.left() - 100.0, "{primo:?} {dopo:?}");
+        h.get_by_label(FILTRI_PRIMA);
+        // Fino in fondo: la freccetta di destra non c'è più, e l'ultimo chip finisce col margine.
+        for _ in 0..5 {
+            if h.query_by_label(FILTRI_DOPO).is_none() {
+                break;
+            }
+            h.get_by_label(FILTRI_DOPO).click();
+            h.run_steps(2);
+        }
+        assert!(h.query_by_label(FILTRI_DOPO).is_none());
+        let ultimo = h.get_by_label("Solo i preferiti").rect();
+        assert!((ultimo.right() - (SCHERMO.x - 18.0)).abs() < 1.0, "{ultimo:?}");
+        h.get_by_label("Solo i preferiti").click();
+        h.run_steps(2);
+        assert_eq!(*h.state(), Some(4));
+        // E indietro fino all'inizio.
+        for _ in 0..5 {
+            if h.query_by_label(FILTRI_PRIMA).is_none() {
+                break;
+            }
+            h.get_by_label(FILTRI_PRIMA).click();
+            h.run_steps(2);
+        }
+        assert!(h.query_by_label(FILTRI_PRIMA).is_none());
+        assert!((h.get_by_label("Con le cartelle").rect().left() - 18.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn una_fila_di_filtri_che_ci_sta_non_ha_freccette() {
+        let h = banco(
+            |ui, _: &mut ()| {
+                fila_di_filtri(ui, "pochi", tema::carta(), 18.0, |ui| ui.add(crate::pulsanti::Chip::new("Tutti i file")));
+            },
+            (),
+        );
+        assert!(h.query_by_label(FILTRI_DOPO).is_none() && h.query_by_label(FILTRI_PRIMA).is_none());
+        assert!(!forme(&h).iter().any(|s| matches!(s, egui::Shape::Mesh(_))));
     }
 
     #[test]

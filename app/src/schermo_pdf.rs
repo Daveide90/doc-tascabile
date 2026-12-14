@@ -376,6 +376,8 @@ enum Azione {
     Cerca,
     Stampa,
     Menu,
+    /// Il titolo toccato: il foglio «Rinomina» (14/12/2026).
+    Rinomina,
     Modo(ModoPdf),
     Strumenti,
 }
@@ -819,7 +821,10 @@ impl TascabileApp {
                     if stampa_nella_barra {
                         b = b.azione(PulsanteIcona::new(icone::PRINT, STAMPA));
                     }
-                    b.azione(PulsanteIcona::new(icone::SEARCH, CERCA)).azione(PulsanteIcona::new(icone::MORE_VERT, MENU)).mostra(ui)
+                    b.azione(PulsanteIcona::new(icone::SEARCH, CERCA))
+                        .azione(PulsanteIcona::new(icone::MORE_VERT, MENU))
+                        .titolo_toccabile(crate::rinomina::RINOMINA_IL_DOCUMENTO)
+                        .mostra(ui)
                 })
                 .inner;
             indietro = r.indietro;
@@ -831,6 +836,7 @@ impl TascabileApp {
                 Some(i) if stampa_nella_barra && i == primo => Some(Azione::Stampa),
                 Some(i) if i == cerca => Some(Azione::Cerca),
                 Some(_) => Some(Azione::Menu),
+                None if r.titolo => Some(Azione::Rinomina),
                 None => None,
             };
         }
@@ -920,6 +926,7 @@ impl TascabileApp {
             Some(Azione::Ripeti) => self.ripeti_pdf(),
             Some(Azione::Cerca) => self.apri_ricerca_pdf(),
             Some(Azione::Stampa) => self.stampa_pdf(),
+            Some(Azione::Rinomina) => self.rinomina_documento_aperto(),
             Some(Azione::Menu) => {
                 diagnosi("menu del pdf: aperto");
                 self.menu_pdf = true;
@@ -1163,9 +1170,10 @@ impl TascabileApp {
     }
 
     /// Il menu del lettore, come quello dell'Editor: Salva, Salva una copia, Copia definitiva;
-    /// Condividi, Stampa, Esporta in Word, il timestamp; Miniature, Vai a pagina, Indice, Ruota le
-    /// pagine, Ritaglia e ingrandisci;
-    /// Informazioni sul documento. Su un telefono stretto, in cima, Ripeti quando all'apertura c'era da ripetere.
+    /// Rinomina, Condividi, Stampa, Esporta in Word, il timestamp; Miniature, Vai a pagina, Indice,
+    /// Ruota le pagine, Ritaglia e ingrandisci; Informazioni sul documento; Nascondi i dati
+    /// personali; in fondo, in rosso, Elimina (Rinomina ed Elimina dal 14/12/2026). Su un telefono
+    /// stretto, in cima, Ripeti quando all'apertura c'era da ripetere.
     fn mostra_menu_pdf(&mut self, ctx: &egui::Context, zona: Rect) {
         if !self.menu_pdf {
             return;
@@ -1176,14 +1184,16 @@ impl TascabileApp {
             menu = menu.voce(icone::REDO, RIPETI_MODIFICA).separatore();
         }
         // I tre salvataggi insieme, uno sotto l'altro: Salva, la copia che si può ancora
-        // modificare e, in rosso, quella che non si modifica più. Sotto un filo, mandare ed
-        // esportare. («Salva pulito» non c'è più dalla 0.9.10: Salva riscrive già tutto il file.)
+        // modificare e, in rosso, quella che non si modifica più. Sotto un filo, rinominare,
+        // mandare ed esportare. («Salva pulito» non c'è più dalla 0.9.10: Salva riscrive già tutto
+        // il file.)
         let data = self.voce_della_data();
         let scelta = menu
             .primo(icone::SAVE, SALVA)
             .voce_spiegata(icone::FILE_COPY, SALVA_COPIA, SPIEGA_SALVA_COPIA)
             .voce_rossa(icone::PICTURE_AS_PDF, COPIA_DEFINITIVA, SPIEGA_COPIA_DEFINITIVA)
             .separatore()
+            .voce(icone::DRIVE_FILE_RENAME_OUTLINE, crate::rinomina::RINOMINA)
             .voce(icone::SHARE, CONDIVIDI)
             .voce(icone::PRINT, STAMPA)
             .voce(icone::DESCRIPTION, crate::pdf_ocr::ESPORTA_WORD)
@@ -1198,6 +1208,8 @@ impl TascabileApp {
             .voce(icone::INFO, INFORMAZIONI)
             .separatore()
             .voce_spiegata(icone::VISIBILITY_OFF, crate::pseudonimi::NASCONDI, crate::pseudonimi::PER_L_IA)
+            .separatore()
+            .voce_rossa(icone::DELETE, crate::elimina::ELIMINA, crate::elimina::NEL_CESTINO)
             .mostra(ctx, pos2(zona.right() - MENU_DESTRA, zona.top() + MENU_SOTTO));
         let Some(scelta) = scelta else { return };
         self.menu_pdf = false;
@@ -1214,17 +1226,19 @@ impl TascabileApp {
             SceltaMenu::Voce(0) => self.salva_pdf(AzioneSalva::Salva, None),
             SceltaMenu::Voce(1) => self.salva_pdf(AzioneSalva::SalvaCopia, None),
             SceltaMenu::Voce(2) => self.apri_copia_definitiva(),
-            SceltaMenu::Voce(3) => self.condividi_pdf_aperto(),
-            SceltaMenu::Voce(4) => self.stampa_pdf(),
-            SceltaMenu::Voce(5) => self.esporta_word_pdf(ctx),
-            SceltaMenu::Voce(6) => self.data_dal_menu(ctx),
-            SceltaMenu::Voce(7) => self.apri_miniature(),
-            SceltaMenu::Voce(8) => self.apri_vai_a_pagina(),
-            SceltaMenu::Voce(9) => self.apri_indice_pdf(),
-            SceltaMenu::Voce(10) => self.apri_ruota_pdf(),
-            SceltaMenu::Voce(11) => self.apri_ritaglio_pdf(),
-            SceltaMenu::Voce(12) => self.apri_informazioni_pdf(),
-            SceltaMenu::Voce(13) => self.pseudonimi_dal_pdf(ctx),
+            SceltaMenu::Voce(3) => self.rinomina_documento_aperto(),
+            SceltaMenu::Voce(4) => self.condividi_pdf_aperto(),
+            SceltaMenu::Voce(5) => self.stampa_pdf(),
+            SceltaMenu::Voce(6) => self.esporta_word_pdf(ctx),
+            SceltaMenu::Voce(7) => self.data_dal_menu(ctx),
+            SceltaMenu::Voce(8) => self.apri_miniature(),
+            SceltaMenu::Voce(9) => self.apri_vai_a_pagina(),
+            SceltaMenu::Voce(10) => self.apri_indice_pdf(),
+            SceltaMenu::Voce(11) => self.apri_ruota_pdf(),
+            SceltaMenu::Voce(12) => self.apri_ritaglio_pdf(),
+            SceltaMenu::Voce(13) => self.apri_informazioni_pdf(),
+            SceltaMenu::Voce(14) => self.pseudonimi_dal_pdf(ctx),
+            SceltaMenu::Voce(15) => self.elimina_documento_aperto(),
             _ => {}
         }
     }
