@@ -9,6 +9,11 @@
 //! Lo stesso foglio serve a «Nuova cartella» della sezione «File» (piano del gestore dei file,
 //! compito 14): il campo vuoto, «Crea», e la cartella nasce dentro quella aperta.
 //!
+//! Dalla 0.12.0 il foglio si apre col nome tutto scelto, e il nome si tocca: il cursore va dove
+//! tocca il dito, un doppio tocco o una pressione lunga scelgono la parola e aprono Taglia, Copia,
+//! Incolla e Tutto (segnalazione del 13/12: «non mi fa evidenziare il testo, se devo fare un copia
+//! non me lo fa fare»). Lo fa `CampoTesto`, per tutti i campi dell'app.
+//!
 //! Nella diagnosi com'è andata, mai il nome.
 
 use std::path::{Path, PathBuf};
@@ -89,7 +94,9 @@ impl TascabileApp {
         }
         let percorso = PathBuf::from(chiave);
         let base = Path::new(nome).file_stem().or_else(|| percorso.file_stem()).map(|b| b.to_string_lossy().into_owned()).unwrap_or_default();
-        self.rinomina.campo = CampoTesto::new().con_testo(&base);
+        // Il nome tutto scelto (0.12.0): scrivere lo sostituisce, un tocco mette il cursore, e con
+        // un doppio tocco o una pressione lunga si copia.
+        self.rinomina.campo = CampoTesto::new().con_testo_scelto(&base);
         self.rinomina.scopo = Some(Scopo::Rinomina(percorso));
         self.rinomina.foglio.apri();
         self.rinomina.aperto = true;

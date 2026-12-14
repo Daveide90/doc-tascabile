@@ -2,7 +2,7 @@
 
 **[English](#english)** · **[Italiano](#italiano)**
 
-Last updated / Ultimo aggiornamento: 13 December 2026, version 0.11.0.
+Last updated / Ultimo aggiornamento: 13 December 2026, version 0.12.0.
 
 ## English
 

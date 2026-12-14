@@ -1,8 +1,13 @@
 //! La sezione «File» (piano del gestore dei file, compito 13, G1): le cartelle del telefono, con la
 //! barra alta col percorso e il Cerca, le due viste («Con le cartelle», «Tutti i file»),
-//! l'ordine, la ricerca nella cartella e il menu di ogni file. È venuta via dalla Home così
-//! com'era, senza operazioni nuove: la Home tiene recenti, «Nuovo», scansione e ricerca, e le sue
+//! l'ordine, il filtro per tipo, la ricerca nella cartella e il menu di ogni file. È venuta via
+//! dalla Home così com'era: la Home tiene recenti, «Nuovo», scansione e ricerca, e le sue
 //! scorciatoie aprono qui la loro cartella. Fra le due sezioni si passa con la barra in basso.
+//!
+//! Dalla 0.12.0 (richiesta dell'autore del 13/12) la sezione mostra tutti i file, non solo quelli
+//! che l'app apre: un file che Tascabile non apre (una foto, un video) va a un'altra app, in
+//! sola lettura («Apri con un'altra app»). L'ordine ha quattro chiavi e due versi, e il filtro
+//! lascia i file di un solo genere.
 //!
 //! Il disco si legge solo quando serve (entrando in una cartella, tornando nella sezione, quando
 //! l'app ritrova il fuoco), mai a ogni frame. Nella diagnosi solo misure: mai nomi di file o di
@@ -13,12 +18,15 @@ pub(crate) mod cestino;
 pub(crate) mod lavori;
 pub(crate) mod scegli_cartella;
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use eframe::egui::{self, Frame, Margin, Rect, RichText, ScrollArea, Ui, Vec2};
 use tascabile_files::{
-    ContoFile, GIORNI_NEL_CESTINO, Ordine, Scorciatoia, Tipo, Voce, elenca, elenca_tutto, nome_contiene, ordina, scorciatoie, tipo_da_nome,
+    Chiave, ContoFile, GIORNI_NEL_CESTINO, Genere, Ordine, Recente, Scorciatoia, Tipo, Voce, elenca, elenca_tutto, genere_da_nome, nome_contiene,
+    ordina_con, scorciatoie, tipo_da_nome,
 };
 use tascabile_platform::diagnosi;
 use tascabile_touch::tema::{self, Carattere};
@@ -27,8 +35,8 @@ use tascabile_touch::{
 };
 
 use crate::home::{
-    Azione, Contesto, RINOMINA, con_margini, etichetta_menu_file, misura, nome_della_cartella, riquadro_accesso, secondi, si_vede_nel_gestore,
-    tipo_della_voce,
+    Azione, Contesto, RINOMINA, con_margini, e_uri, etichetta_menu_file, misura, nome_della_cartella, riquadro_accesso, secondi, si_apre,
+    tipo_del_genere,
 };
 use crate::quando::{self, Locale};
 use archivio::{SceltaArchivio, VistaArchivio};
@@ -47,17 +55,63 @@ pub const VISTA_CARTELLE: &str = "Con le cartelle";
 pub const VISTA_TUTTI: &str = "Tutti i file";
 /// Il file della vista scelta, nella cartella dell'app.
 pub const FILE_VISTA: &str = "vista-cartelle";
-/// L'ordine dei file di una cartella (richiesta dell'autore del 10/11: «i file devono essere
-/// sortabili per ultima modifica, anzi deve essere il default»): la parola davanti, le due scelte
-/// e il file dove resta scritta, nella cartella dell'app.
-pub const ORDINA: &str = "Ordina per";
-pub const ORDINE_MODIFICA: &str = "Ultima modifica";
+/// L'ordine dei file di una cartella (richieste dell'autore del 10/11 e del 13/12: «ultimo
+/// utilizzo (default), tipo ecc.»): le quattro chiavi, la voce che gira il verso, e il file dove
+/// la scelta resta scritta, nella cartella dell'app. Il pulsante dice la chiave di adesso e apre
+/// il menu con le altre.
+pub const ORDINE_USO: &str = "Ultimo utilizzo";
 pub const ORDINE_NOME: &str = "Nome";
+pub const ORDINE_MISURA: &str = "Dimensione";
+pub const ORDINE_GENERE: &str = "Tipo";
+pub const INVERTI_ORDINE: &str = "Inverti l'ordine";
 pub const FILE_ORDINE: &str = "ordine-file";
+/// Il filtro per tipo di file (richiesta dell'autore del 13/12): il pulsante dice il genere di
+/// adesso e apre il menu con gli altri. Senza filtro, tutti.
+pub const FILTRO_TUTTI: &str = "Tutti i tipi";
+/// «Apri con un'altra app»: la voce del menu, il titolo dell'elenco delle app, e gli avvisi.
+pub const APRI_FUORI: &str = "Apri con un'altra app";
+pub(crate) const NESSUNA_APP: &str = "Nessuna app sul telefono apre questo file.";
+pub(crate) const NON_SI_INSTALLA: &str = "Le app non si installano da qui: usa il gestore dei file del telefono.";
+pub(crate) const NON_SI_APRE_FUORI: &str = "Questo file non si può dare a un'altra app.";
 /// I file al più nella vista «Tutti i file» e nella ricerca di una cartella.
 const TUTTI_AL_MASSIMO: usize = 2000;
 /// Mentre si leggono tutti i file di una cartella.
-pub(crate) const CERCO_I_DOCUMENTI: &str = "Cerco i documenti…";
+pub(crate) const CERCO_I_DOCUMENTI: &str = "Cerco i file…";
+
+/// Il nome di una chiave dell'ordine, sul pulsante e nel menu.
+pub(crate) fn nome_della_chiave(chiave: Chiave) -> &'static str {
+    match chiave {
+        Chiave::Uso => ORDINE_USO,
+        Chiave::Nome => ORDINE_NOME,
+        Chiave::Misura => ORDINE_MISURA,
+        Chiave::Genere => ORDINE_GENERE,
+    }
+}
+
+/// Le chiavi dell'ordine, come stanno nel menu.
+const CHIAVI: [Chiave; 4] = [Chiave::Uso, Chiave::Nome, Chiave::Misura, Chiave::Genere];
+
+/// Il nome di un genere nel filtro, al plurale; senza filtro «Tutti i tipi».
+pub(crate) fn nome_del_filtro(filtro: Option<Genere>) -> &'static str {
+    match filtro {
+        None => FILTRO_TUTTI,
+        Some(Genere::Documento) => "Documenti",
+        Some(Genere::Pdf) => "PDF",
+        Some(Genere::Foglio) => "Fogli",
+        Some(Genere::Presentazione) => "Slide",
+        Some(Genere::Immagine) => "Immagini",
+        Some(Genere::Video) => "Video",
+        Some(Genere::Audio) => "Audio",
+        Some(Genere::Archivio) => "Archivi",
+        Some(Genere::Altro) => "Altro",
+    }
+}
+
+/// Mette `voci` nell'ordine scelto; per «Ultimo utilizzo» contano anche le aperture in Tascabile
+/// (`aperti`: il percorso e quando, in secondi UTC, dai recenti).
+fn metti_in_ordine(voci: &mut [Voce], ordine: Ordine, aperti: &HashMap<PathBuf, u64>) {
+    ordina_con(voci, ordine, |p| aperti.get(p).map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(*s)));
+}
 
 /// La prima azione della barra della selezione (compito 16).
 pub const SCEGLI_TUTTI: &str = "Scegli tutti";
@@ -112,6 +166,38 @@ fn riga(ui: &mut Ui, voce: tascabile_touch::Voce<'_>) -> Option<Tocco> {
     r.aperta().then_some(Tocco::Apri)
 }
 
+/// Una riga che non si vede occupa solo il suo posto, senza costruire i suoi testi (data, misura,
+/// etichetta del menu): vero se è così, e chi disegna passa alla riga dopo. Dalla 0.12.0 la
+/// sezione mostra tutti i file, e in una cartella con migliaia di foto costruire quei testi per
+/// ogni riga a ogni frame rallentava lo schermo (giro di audit 6 del 13/12). `riga` fa lo stesso
+/// controllo, ma dopo che i testi sono già fatti.
+fn salta_se_non_si_vede(ui: &mut Ui) -> bool {
+    let posto = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), tema::VOCE));
+    if ui.is_rect_visible(posto) {
+        return false;
+    }
+    ui.allocate_space(posto.size());
+    true
+}
+
+/// I file di una cartella e delle sue sottocartelle, per la vista «Tutti i file» e per la ricerca:
+/// con un filtro, quelli di quel genere, al più [`TUTTI_AL_MASSIMO`]. Senza filtro i file che
+/// l'app tratta (documenti, PDF, slide, fogli, archivi) e tutti gli altri si contano a parte,
+/// ognuno col suo tetto: dalla 0.12.0 si vedono anche foto e video, e in una memoria con migliaia
+/// di foto recenti i documenti uscivano dal tetto, così la ricerca non li trovava più (giro di
+/// audit 6 del 13/12). Legge il disco a lungo: va chiamata su un thread.
+fn tutti_i_file(cartella: &Path, filtro: Option<Genere>) -> Vec<Voce> {
+    match filtro {
+        Some(genere) => elenca_tutto(cartella, TUTTI_AL_MASSIMO, |v| v.genere() == genere),
+        None => {
+            let suoi = |v: &Voce| si_apre(v.tipo) || v.tipo == Tipo::Archivio;
+            let mut tutti = elenca_tutto(cartella, TUTTI_AL_MASSIMO, suoi);
+            tutti.extend(elenca_tutto(cartella, TUTTI_AL_MASSIMO, |v| !suoi(v)));
+            tutti
+        }
+    }
+}
+
 /// La voce in testa a una cartella che ne crea una dentro (compito 14).
 pub const NUOVA_CARTELLA: &str = "Nuova cartella";
 /// Il foglio coi dettagli di un file o di una cartella, e le sue righe.
@@ -133,6 +219,9 @@ pub fn etichetta_menu_cartella(nome: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VoceMenu {
     Apri,
+    /// Il file a un'altra app, scelta dall'elenco di Android (0.12.0): per i file che Tascabile
+    /// non apre è la prima voce.
+    ApriFuori,
     /// Un archivio: le voci che ha dentro (compito 17).
     GuardaDentro,
     /// Un archivio: estratto in una cartella nuova accanto a lui.
@@ -152,6 +241,7 @@ impl VoceMenu {
     fn icona_ed_etichetta(self) -> (&'static str, &'static str) {
         match self {
             VoceMenu::Apri => (icone::FILE_OPEN, "Apri"),
+            VoceMenu::ApriFuori => (icone::OPEN_IN_NEW, APRI_FUORI),
             VoceMenu::GuardaDentro => (icone::VISIBILITY, archivio::GUARDA_DENTRO),
             VoceMenu::EstraiQui => (icone::FOLDER_OPEN, archivio::ESTRAI_QUI),
             VoceMenu::Rinomina => (icone::DRIVE_FILE_RENAME_OUTLINE, RINOMINA),
@@ -202,10 +292,20 @@ impl MenuFile {
 /// voci non ci sono. Una cartella che contiene il cestino (`protetta`) non si rinomina, non si
 /// sposta e non si elimina (revisione del 12/12, A1). Una cartella non si condivide (si
 /// condividono i file). Un archivio si guarda dentro e si estrae, invece di aprirsi, e non si
-/// comprime di nuovo (compito 17).
+/// comprime di nuovo (compito 17). Un file va anche a un'altra app («Apri con un'altra app»,
+/// 0.12.0): per quelli che Tascabile non apre (una foto, un video) è la prima voce, e «Apri» non
+/// c'è.
 pub(crate) fn voci_del_menu(percorso: &Path, cartella: bool, archivio: bool, aperto: Option<&Path>, protetta: bool) -> Vec<VoceMenu> {
     let tocca_l_aperto = protetta || aperto.is_some_and(|a| a.starts_with(percorso));
-    let mut voci = if archivio { vec![VoceMenu::GuardaDentro, VoceMenu::EstraiQui] } else { vec![VoceMenu::Apri] };
+    let si_apre_qui = cartella || percorso.file_name().is_some_and(|n| si_apre(tipo_da_nome(&n.to_string_lossy())));
+    let mut voci = match (archivio, si_apre_qui) {
+        (true, _) => vec![VoceMenu::GuardaDentro, VoceMenu::EstraiQui],
+        (false, true) => vec![VoceMenu::Apri],
+        (false, false) => Vec::new(),
+    };
+    if !cartella {
+        voci.push(VoceMenu::ApriFuori);
+    }
     if !protetta {
         voci.push(VoceMenu::Rinomina);
     }
@@ -266,28 +366,21 @@ fn frase_del_conto(conto: &ContoFile) -> String {
     }
 }
 
-/// La riga in fondo a una cartella che ha file che la sezione non mostra (revisione del 12/12,
-/// M3): quanti sono, e che seguono la cartella.
-fn frase_dei_file_che_non_si_vedono(n: usize) -> String {
-    if n == 1 {
-        t("1 file che qui non si vede: segue la cartella se la sposti o la elimini.").to_string()
-    } else {
-        tascabile_touch::tf!("{} file che qui non si vedono: seguono la cartella se la sposti o la elimini.", n)
-    }
-}
-
-/// Il nome di un tipo di file per i dettagli.
-fn nome_del_tipo(tipo: Tipo, cartella: bool) -> &'static str {
+/// Il nome del genere di un file per i dettagli.
+fn nome_del_genere(genere: Genere, cartella: bool) -> &'static str {
     if cartella {
         return "Cartella";
     }
-    match tipo {
-        Tipo::Documento => "Documento",
-        Tipo::Pdf => "PDF",
-        Tipo::Presentazione => "Presentazione",
-        Tipo::Foglio => "Foglio di calcolo",
-        Tipo::Archivio => "Archivio",
-        Tipo::Altro => "Altro",
+    match genere {
+        Genere::Documento => "Documento",
+        Genere::Pdf => "PDF",
+        Genere::Presentazione => "Presentazione",
+        Genere::Foglio => "Foglio di calcolo",
+        Genere::Immagine => "Immagine",
+        Genere::Video => "File video",
+        Genere::Audio => "File audio",
+        Genere::Archivio => "Archivio",
+        Genere::Altro => "Altro",
     }
 }
 
@@ -305,7 +398,7 @@ impl Dettagli {
         let meta = std::fs::symlink_metadata(percorso).ok();
         let e_cartella = meta.as_ref().is_some_and(|m| m.is_dir());
         let nome = percorso.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let tipo = t(nome_del_tipo(tipo_da_nome(&nome), e_cartella)).to_string();
+        let tipo = t(nome_del_genere(genere_da_nome(&nome), e_cartella)).to_string();
         // Il nome e la cartella si mostrano puliti (revisione del 12/12, D3).
         let (nome, cartella) = (archivio::nome_da_mostrare(&nome), archivio::nome_da_mostrare(cartella));
         let misura = match &meta {
@@ -364,6 +457,15 @@ pub struct Gestore {
     /// L'ordine dei file delle cartelle, e il file dove resta scritto.
     ordine: Ordine,
     file_ordine: PathBuf,
+    /// Il genere dei soli file da mostrare (0.12.0); None: tutti. Resta finché l'app è aperta,
+    /// non si scrive; una scorciatoia della Home lo toglie.
+    filtro: Option<Genere>,
+    /// Quando i file dei recenti sono stati aperti in Tascabile (secondi UTC), per l'ordine
+    /// «Ultimo utilizzo»: li dà l'app prima di disegnare (`imposta_aperti`).
+    aperti: HashMap<PathBuf, u64>,
+    /// Il menu dell'ordine e quello del filtro, se sono aperti: dove sta il loro angolo.
+    menu_ordine: Option<egui::Pos2>,
+    menu_filtro: Option<egui::Pos2>,
     /// Il menu aperto di un file o di una cartella (compito 14).
     menu: Option<MenuFile>,
     /// Il navigatore «scegli dove» di Sposta e Copia: finché c'è, la sezione mostra lui.
@@ -405,6 +507,10 @@ impl Gestore {
             file_vista: cartella_app.join(FILE_VISTA),
             ordine: std::fs::read_to_string(cartella_app.join(FILE_ORDINE)).map(|t| Ordine::da_testo(&t)).unwrap_or_default(),
             file_ordine: cartella_app.join(FILE_ORDINE),
+            filtro: None,
+            aperti: HashMap::new(),
+            menu_ordine: None,
+            menu_filtro: None,
             menu: None,
             scegli: None,
             conferma: None,
@@ -450,6 +556,8 @@ impl Gestore {
         self.cestino_cambiato();
         self.storia.clear();
         self.chiudi_ricerca_in_cartella();
+        // Chi arriva da una scorciatoia vuole vedere quella cartella, tutta.
+        self.filtro = None;
         // Revisione del 12/12, M1: la selezione non segue la sezione in un'altra cartella.
         self.scelti = None;
         self.cartella = None;
@@ -486,25 +594,74 @@ impl Gestore {
         }
     }
 
-    /// L'ordine dei file delle cartelle: i più recenti in cima o per nome; resta per le volte
-    /// dopo. La cartella aperta si rimette in ordine subito, anche coi file delle sottocartelle.
+    /// L'ordine dei file delle cartelle (la chiave e il verso); resta per le volte dopo. La
+    /// cartella aperta si rimette in ordine subito, anche coi file delle sottocartelle.
     fn scegli_ordine(&mut self, ordine: Ordine) {
         if self.ordine == ordine {
             return;
         }
         self.ordine = ordine;
-        diagnosi(format!("cartella: ordine per {}", if ordine == Ordine::Nome { "nome" } else { "ultima modifica" }));
+        diagnosi(format!("cartella: ordine per {}", ordine.testo()));
         if let Err(e) = std::fs::write(&self.file_ordine, ordine.testo()) {
             diagnosi(format!("cartella: ordine non salvato ({:?})", e.kind()));
         }
+        self.rimetti_in_ordine();
+    }
+
+    /// La cartella aperta di nuovo nell'ordine scelto, senza rileggere il disco.
+    fn rimetti_in_ordine(&mut self) {
+        let (ordine, aperti) = (self.ordine, &self.aperti);
         if let Some(c) = self.cartella.as_mut() {
             if let Ok(voci) = c.voci.as_mut() {
-                ordina(voci, ordine);
+                metti_in_ordine(voci, ordine, aperti);
             }
             if let Some(tutti) = c.tutti.as_mut() {
-                ordina(tutti, ordine);
+                metti_in_ordine(tutti, ordine, aperti);
             }
         }
+    }
+
+    /// Le aperture in Tascabile, dai recenti: servono all'ordine «Ultimo utilizzo». L'app le dà
+    /// prima di disegnare la sezione; se sono cambiate (un documento appena aperto) e l'ordine è
+    /// quello, la cartella si rimette in ordine. I documenti arrivati da un'altra app non sono
+    /// file delle cartelle e non contano.
+    pub fn imposta_aperti(&mut self, recenti: &[Recente]) {
+        let nuovi: HashMap<PathBuf, u64> = recenti.iter().filter(|r| !e_uri(&r.chiave)).map(|r| (PathBuf::from(&r.chiave), r.aperto_alle)).collect();
+        if nuovi == self.aperti {
+            return;
+        }
+        self.aperti = nuovi;
+        if self.ordine.chiave == Chiave::Uso {
+            self.rimetti_in_ordine();
+        }
+    }
+
+    /// Il filtro per genere: solo i file di quel genere, o tutti. I file delle sottocartelle si
+    /// rileggono, perché il tetto di «Tutti i file» conta solo quelli che passano il filtro.
+    fn scegli_filtro(&mut self, filtro: Option<Genere>) {
+        if self.filtro == filtro {
+            return;
+        }
+        self.filtro = filtro;
+        diagnosi(format!("cartella: filtro {}", filtro.map_or_else(|| "tolto".to_string(), |g| format!("{g:?}"))));
+        if let Some(c) = self.cartella.as_mut() {
+            c.tutti = None;
+            c.in_lettura = None;
+        }
+        // Una selezione fatta con un altro filtro toccherebbe file che non si vedono più.
+        self.scelti = None;
+    }
+
+    /// Il filtro di adesso.
+    #[cfg(test)]
+    pub(crate) fn filtro(&self) -> Option<Genere> {
+        self.filtro
+    }
+
+    /// L'ordine di adesso.
+    #[cfg(test)]
+    pub(crate) fn ordine(&self) -> Ordine {
+        self.ordine
     }
 
     /// Legge `percorso` e lo mette sullo schermo, senza toccare la storia. Una selezione finisce
@@ -516,7 +673,7 @@ impl Gestore {
         }
         let mut voci = elenca(&percorso);
         if let Ok(v) = voci.as_mut() {
-            ordina(v, self.ordine);
+            metti_in_ordine(v, self.ordine, &self.aperti);
         }
         match &voci {
             Ok(v) => {
@@ -565,6 +722,9 @@ impl Gestore {
         if self.menu.take().is_some() || self.conferma.take().is_some() {
             return true;
         }
+        if self.menu_ordine.take().is_some() || self.menu_filtro.take().is_some() {
+            return true;
+        }
         if self.foglio_dettagli.indietro() {
             self.dettagli = None;
             return true;
@@ -579,6 +739,8 @@ impl Gestore {
             c.chiudi_sopra();
         }
         self.menu = None;
+        self.menu_ordine = None;
+        self.menu_filtro = None;
         self.conferma = None;
         if self.foglio_dettagli.aperto() {
             self.foglio_dettagli.chiudi();
@@ -642,6 +804,7 @@ impl Gestore {
                 None
             }
             VoceMenu::Apri => Some(Azione::ApriFile { percorso: m.percorso, nome: m.nome }),
+            VoceMenu::ApriFuori => Some(Azione::ApriFuori { percorso: m.percorso, scegli: true }),
             VoceMenu::GuardaDentro => Some(Azione::Lavoro(Lavoro::Elenca { archivio: m.percorso })),
             VoceMenu::EstraiQui => Some(Azione::Estrai { dove: cartella(), archivio: m.percorso }),
             VoceMenu::Rinomina => Some(Azione::Rinomina { chiave: m.percorso.to_string_lossy().into_owned(), nome: m.nome }),
@@ -897,6 +1060,8 @@ impl Gestore {
         if let Some(a) = self.mostra_menu(&ctx) {
             azione = Some(a);
         }
+        self.mostra_menu_ordine(&ctx);
+        self.mostra_menu_filtro(&ctx);
         if let Some(a) = self.mostra_conferma(&ctx) {
             azione = Some(a);
         }
@@ -923,6 +1088,50 @@ impl Gestore {
         match scelta {
             SceltaMenu::Voce(i) => self.scegli_voce(*voci.get(i)?, m),
             SceltaMenu::Fuori => None,
+        }
+    }
+
+    /// Il menu dell'ordine, se è aperto: le quattro chiavi (quella di adesso in grassetto, col
+    /// segno di spunta) e «Inverti l'ordine». Si chiude con una scelta o con un tocco fuori.
+    fn mostra_menu_ordine(&mut self, ctx: &egui::Context) {
+        let Some(angolo) = self.menu_ordine else { return };
+        let ordine = self.ordine;
+        let mut menu = Menu::new(egui::Id::new("menu_ordine"));
+        for chiave in CHIAVI {
+            let nome = nome_della_chiave(chiave);
+            menu = if chiave == ordine.chiave { menu.primo(icone::CHECK, nome) } else { menu.voce(icone::SORT, nome) };
+        }
+        let verso = if ordine.inverso { icone::ARROW_DOWNWARD } else { icone::ARROW_UPWARD };
+        let Some(scelta) = menu.separatore().voce(verso, INVERTI_ORDINE).mostra(ctx, angolo) else { return };
+        self.menu_ordine = None;
+        match scelta {
+            SceltaMenu::Voce(i) => match CHIAVI.get(i) {
+                // Una chiave nuova parte dal suo verso solito.
+                Some(chiave) if *chiave != ordine.chiave => self.scegli_ordine(Ordine::per(*chiave)),
+                Some(_) => {}
+                None => self.scegli_ordine(Ordine { inverso: !ordine.inverso, ..ordine }),
+            },
+            SceltaMenu::Fuori => {}
+        }
+    }
+
+    /// Il menu del filtro, se è aperto: «Tutti i tipi» e i generi, quello di adesso in grassetto.
+    fn mostra_menu_filtro(&mut self, ctx: &egui::Context) {
+        let Some(angolo) = self.menu_filtro else { return };
+        let filtro = self.filtro;
+        let scelte: Vec<Option<Genere>> = std::iter::once(None).chain(Genere::TUTTI.into_iter().map(Some)).collect();
+        let mut menu = Menu::new(egui::Id::new("menu_filtro"));
+        for f in &scelte {
+            let icona = f.map_or(icone::APPS, |g| tipo_del_genere(g).icona());
+            let nome = nome_del_filtro(*f);
+            menu = if *f == filtro { menu.primo(icona, nome) } else { menu.voce(icona, nome) };
+        }
+        let Some(scelta) = menu.mostra(ctx, angolo) else { return };
+        self.menu_filtro = None;
+        if let SceltaMenu::Voce(i) = scelta
+            && let Some(f) = scelte.get(i)
+        {
+            self.scegli_filtro(*f);
         }
     }
 
@@ -972,9 +1181,11 @@ impl Gestore {
 
     /// La schermata della cartella aperta: la barra alta col percorso e il Cerca; la ricerca, se è
     /// aperta; le due viste («Con le cartelle»: «..», le sottocartelle e i file; «Tutti i file»:
-    /// anche quelli delle sottocartelle, i più recenti prima). Solo i file che l'app apre.
+    /// anche quelli delle sottocartelle, i più recenti prima). Tutti i file, o quelli del genere
+    /// scelto nel filtro.
     fn mostra_cartella(&mut self, ui: &mut Ui, c: &Contesto, azione: &mut Option<Azione>) {
-        let (tutti_insieme, ordine) = (self.tutti_insieme, self.ordine);
+        let (tutti_insieme, ordine, filtro) = (self.tutti_insieme, self.ordine, self.filtro);
+        let passa = move |v: &Voce| filtro.is_none_or(|g| v.genere() == g);
         let cercato = if self.cerca_in_cartella { self.ricerca.testo().trim().to_string() } else { String::new() };
         // Tutti i file della cartella, letti la prima volta che servono (vista o ricerca), su un
         // thread; intanto «Cerco i documenti…».
@@ -987,11 +1198,11 @@ impl Gestore {
                     let (manda, arriva) = std::sync::mpsc::channel();
                     let percorso = c.percorso.clone();
                     let lavoro = move || {
-                        let _ = manda.send(elenca_tutto(&percorso, TUTTI_AL_MASSIMO, |v| si_vede_nel_gestore(v.tipo)));
+                        let _ = manda.send(tutti_i_file(&percorso, filtro));
                     };
                     if std::thread::Builder::new().name("cartella-tutti".into()).spawn(lavoro).is_err() {
-                        let mut tutti = elenca_tutto(&c.percorso, TUTTI_AL_MASSIMO, |v| si_vede_nel_gestore(v.tipo));
-                        ordina(&mut tutti, ordine);
+                        let mut tutti = tutti_i_file(&c.percorso, filtro);
+                        metti_in_ordine(&mut tutti, ordine, &self.aperti);
                         c.tutti = Some(tutti);
                     } else {
                         c.in_lettura = Some(arriva);
@@ -1000,8 +1211,8 @@ impl Gestore {
                 Some(arriva) => match arriva.try_recv() {
                     Ok(mut tutti) => {
                         diagnosi(format!("cartella: {} file con le sottocartelle", tutti.len()));
-                        // Arrivano dal più recente: per nome, se è l'ordine scelto.
-                        ordina(&mut tutti, ordine);
+                        // Arrivano dal più recente: si mettono nell'ordine scelto.
+                        metti_in_ordine(&mut tutti, ordine, &self.aperti);
                         c.tutti = Some(tutti);
                         c.in_lettura = None;
                     }
@@ -1024,7 +1235,7 @@ impl Gestore {
         let si_risale = self.si_risale();
         let protette = lavori::cartelle_protette(&self.radice);
         let (mut indietro, mut su, mut vai, mut vista, mut cerca) = (false, false, None, None, false);
-        let mut ordine_scelto = None;
+        let (mut apri_ordine, mut apri_filtro): (Option<egui::Pos2>, Option<egui::Pos2>) = (None, None);
         let mut menu: Option<MenuFile> = None;
         let (mut nuova, mut apri_cestino) = (false, false);
         let nel_cestino = match self.nel_cestino {
@@ -1079,15 +1290,21 @@ impl Gestore {
                     vista = Some(true);
                 }
             });
-            // L'ordine dei file: dal modificato più di recente (com'è la prima volta) o per nome.
+            // L'ordine e il filtro: due pulsanti che dicono la scelta di adesso e aprono il loro
+            // menu sotto di sé, dentro lo schermo. Quello del filtro è acceso se un filtro c'è.
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = tema::SPAZIO;
-                ui.label(RichText::new(t(ORDINA)).font(Carattere::Testo.font(ui.ctx(), 13.0)).color(tema::matita()));
-                for (nome, o) in [(ORDINE_MODIFICA, Ordine::Modifica), (ORDINE_NOME, Ordine::Nome)] {
-                    if ui.add(Chip::new(nome).acceso(ordine == o)).clicked() {
-                        ordine_scelto = Some(o);
-                    }
+                let bordo = ui.ctx().content_rect().right() - tema::SPAZIO;
+                let sotto = |r: Rect| egui::pos2((r.left() + tema::MENU).min(bordo), r.bottom() + 4.0);
+                let verso = if ordine.inverso { icone::ARROW_UPWARD } else { icone::SORT };
+                let r = ui.add(Chip::new(nome_della_chiave(ordine.chiave)).icona(verso));
+                if r.clicked() {
+                    apri_ordine = Some(sotto(r.rect));
+                }
+                let r = ui.add(Chip::new(nome_del_filtro(filtro)).icona(icone::FILTER_LIST).acceso(filtro.is_some()));
+                if r.clicked() {
+                    apri_filtro = Some(sotto(r.rect));
                 }
             });
         });
@@ -1108,14 +1325,17 @@ impl Gestore {
                         };
                         let trovati: Vec<&Voce> = tutti.iter().filter(|v| cercato.is_empty() || nome_contiene(&v.nome, &cercato)).collect();
                         if trovati.is_empty() {
-                            let testo = if cercato.is_empty() { "Nessun documento qui." } else { "Nessun documento trovato." };
+                            let testo = if cercato.is_empty() { "Nessun file qui." } else { "Nessun file trovato." };
                             Frame::NONE.inner_margin(Margin::same(18)).show(ui, |ui| ui.label(RichText::new(t(testo)).color(tema::matita())));
                         }
                         for (i, v) in trovati.iter().enumerate() {
                             visibili.push(v.percorso.clone());
+                            if salta_se_non_si_vede(ui) {
+                                continue;
+                            }
                             let dove = dove_nella_cartella(&cartella.percorso, v, &oggi);
                             let etichetta = etichetta_menu_file(&v.nome);
-                            let mut voce = tascabile_touch::Voce::nome_proprio(tipo_della_voce(v.tipo), &v.nome)
+                            let mut voce = tascabile_touch::Voce::nome_proprio(tipo_del_genere(v.genere()), &v.nome)
                                 .dove(icone::SCHEDULE, &dove)
                                 .ultima(i + 1 == trovati.len());
                             voce = match quadretto(&v.percorso) {
@@ -1132,11 +1352,8 @@ impl Gestore {
                         }
                         return;
                     }
-                    let voci: Vec<&Voce> =
-                        cartella.voci.as_deref().unwrap_or(&[]).iter().filter(|v| v.cartella || si_vede_nel_gestore(v.tipo)).collect();
-                    // I file che la sezione non mostra: una riga in fondo li dice (M3).
-                    let non_si_vedono =
-                        cartella.voci.as_deref().unwrap_or(&[]).iter().filter(|v| !v.cartella && !si_vede_nel_gestore(v.tipo)).count();
+                    // Le cartelle sempre, per poterci entrare; i file tutti, o quelli del filtro.
+                    let voci: Vec<&Voce> = cartella.voci.as_deref().unwrap_or(&[]).iter().filter(|v| v.cartella || passa(v)).collect();
                     // In testa, «Nuova cartella» (compito 14); non nella selezione.
                     if cartella.voci.is_ok() && !in_selezione {
                         nuova = tascabile_touch::Voce::new(tascabile_touch::Tipo::Cartella, NUOVA_CARTELLA).icona(icone::ADD).mostra(ui).aperta();
@@ -1150,22 +1367,24 @@ impl Gestore {
                             let testo = tascabile_touch::tf!("Non riesco a leggere questa cartella ({}).", format!("{:?}", e.kind()));
                             Frame::NONE.inner_margin(Margin::same(18)).show(ui, |ui| ui.colored_label(tema::rosso(), testo));
                         }
-                        Ok(_) if voci.is_empty() && non_si_vedono == 0 => {
-                            Frame::NONE
-                                .inner_margin(Margin::same(18))
-                                .show(ui, |ui| ui.label(RichText::new(t("Cartella vuota.")).color(tema::matita())));
+                        Ok(tutte) if voci.is_empty() => {
+                            // Vuota davvero, o con dentro solo file che il filtro lascia fuori.
+                            let testo = if tutte.is_empty() { "Cartella vuota." } else { "Nessun file di questo tipo qui." };
+                            Frame::NONE.inner_margin(Margin::same(18)).show(ui, |ui| ui.label(RichText::new(t(testo)).color(tema::matita())));
                         }
-                        Ok(_) if voci.is_empty() => {}
                         Ok(_) => {
                             for (i, v) in voci.iter().enumerate() {
                                 let ultima = i + 1 == voci.len();
                                 visibili.push(v.percorso.clone());
+                                if salta_se_non_si_vede(ui) {
+                                    continue;
+                                }
                                 let (dove, etichetta) = if v.cartella {
                                     (String::new(), etichetta_menu_cartella(&v.nome))
                                 } else {
                                     (dove_del_file(v, &oggi), etichetta_menu_file(&v.nome))
                                 };
-                                let tipo = if v.cartella { tascabile_touch::Tipo::Cartella } else { tipo_della_voce(v.tipo) };
+                                let tipo = if v.cartella { tascabile_touch::Tipo::Cartella } else { tipo_del_genere(v.genere()) };
                                 let mut voce = tascabile_touch::Voce::nome_proprio(tipo, &v.nome).ultima(ultima);
                                 if !v.cartella {
                                     voce = voce.dove(icone::SCHEDULE, &dove);
@@ -1184,12 +1403,6 @@ impl Gestore {
                                 }
                             }
                         }
-                    }
-                    if non_si_vedono > 0 {
-                        let testo = frase_dei_file_che_non_si_vedono(non_si_vedono);
-                        Frame::NONE.inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(testo).font(Carattere::Testo.font(ui.ctx(), 14.0)).color(tema::matita())).wrap())
-                        });
                     }
                 });
             });
@@ -1224,8 +1437,13 @@ impl Gestore {
         if let Some(t) = vista {
             self.scegli_vista(t);
         }
-        if let Some(o) = ordine_scelto {
-            self.scegli_ordine(o);
+        if apri_ordine.is_some() {
+            diagnosi("cartella: menu dell'ordine aperto");
+            self.menu_ordine = apri_ordine;
+        }
+        if apri_filtro.is_some() {
+            diagnosi("cartella: menu del filtro aperto");
+            self.menu_filtro = apri_filtro;
         }
         if cerca {
             if self.cerca_in_cartella {
@@ -1269,10 +1487,14 @@ pub(crate) fn mostra_menu_file(ctx: &egui::Context, menu: &mut Option<(PathBuf, 
     }
 }
 
-/// Che cosa fa un tocco su un file della sezione: lo apre; un archivio, ci si guarda dentro.
+/// Che cosa fa un tocco su un file della sezione: lo apre; un archivio, ci si guarda dentro; un
+/// file che Tascabile non apre (una foto, un video) va all'app solita del telefono (0.12.0).
 fn apri_la_voce(v: &Voce) -> Azione {
     if v.tipo == Tipo::Archivio {
         return Azione::Lavoro(Lavoro::Elenca { archivio: v.percorso.clone() });
+    }
+    if !si_apre(v.tipo) {
+        return Azione::ApriFuori { percorso: v.percorso.clone(), scegli: false };
     }
     Azione::ApriFile { percorso: v.percorso.clone(), nome: v.nome.clone() }
 }
@@ -1301,8 +1523,8 @@ fn dove_del_file(v: &Voce, oggi: &Locale) -> String {
 fn conteggio(voci: &io::Result<Vec<Voce>>) -> String {
     let Ok(voci) = voci else { return t("Non si legge").to_string() };
     let cartelle = voci.iter().filter(|v| v.cartella).count();
-    // Solo i file che l'app apre: gli altri non si vedono.
-    let file = voci.iter().filter(|v| !v.cartella && si_vede_nel_gestore(v.tipo)).count();
+    // Tutti i file: dalla 0.12.0 si vedono anche quelli che l'app non apre.
+    let file = voci.iter().filter(|v| !v.cartella).count();
     let mut pezzi = Vec::new();
     match cartelle {
         0 => {}
@@ -1318,7 +1540,6 @@ fn conteggio(voci: &io::Result<Vec<Voce>>) -> String {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::home::si_apre;
     use crate::prova::cartella_di_prova;
     use tascabile_files::Tipo;
 
@@ -1592,6 +1813,100 @@ mod test {
         assert_eq!(v.tipo, Tipo::Archivio);
         assert_eq!(apri_la_voce(&v), Azione::Lavoro(Lavoro::Elenca { archivio: zip }));
         assert_eq!(conteggio(&Ok(vec![v])), "1 file");
+    }
+
+    /// 0.12.0 (richiesta dell'autore del 13/12): un file che Tascabile non apre ha «Apri con
+    /// un'altra app» come prima voce del menu e non ha «Apri»; gli altri file l'hanno dopo «Apri»
+    /// (o dopo le voci dell'archivio); una cartella no. Il tocco su un file così lo dà all'app
+    /// solita del telefono, la voce del menu all'elenco delle app.
+    #[test]
+    fn un_file_che_l_app_non_apre_va_a_un_altra_app() {
+        let (mut g, file, radice) = sezione_con_un_file("menu-apri-fuori");
+        let foto = radice.join("Download/ferita.jpg");
+        std::fs::write(&foto, b"jpg").unwrap();
+        let voci = voci_del_menu(&foto, false, false, None, false);
+        assert_eq!(voci[0], VoceMenu::ApriFuori);
+        assert!(!voci.contains(&VoceMenu::Apri), "{voci:?}");
+        assert!(voci.contains(&VoceMenu::Rinomina) && voci.contains(&VoceMenu::Condividi) && voci.contains(&VoceMenu::Elimina));
+        assert_eq!(&voci_del_menu(&file, false, false, None, false)[..2], [VoceMenu::Apri, VoceMenu::ApriFuori]);
+        let zip = radice.join("Download/Referti.zip");
+        assert_eq!(&voci_del_menu(&zip, false, true, None, false)[..3], [VoceMenu::GuardaDentro, VoceMenu::EstraiQui, VoceMenu::ApriFuori]);
+        assert!(!voci_del_menu(&radice.join("Download/Lavoro"), true, false, None, false).contains(&VoceMenu::ApriFuori));
+        assert_eq!(g.scegli_voce(VoceMenu::ApriFuori, menu_di(&foto)), Some(Azione::ApriFuori { percorso: foto.clone(), scegli: true }));
+        g.aggiorna();
+        let v = g.voci().unwrap().iter().find(|v| v.nome == "ferita.jpg").cloned().expect("la foto non si vede");
+        assert_eq!((v.tipo, v.genere()), (Tipo::Altro, Genere::Immagine));
+        assert_eq!(apri_la_voce(&v), Azione::ApriFuori { percorso: foto, scegli: false });
+        // I nomi dei generi nei dettagli e nel filtro.
+        assert_eq!((nome_del_genere(Genere::Immagine, false), nome_del_genere(Genere::Video, false)), ("Immagine", "File video"));
+        assert_eq!(nome_del_genere(Genere::Immagine, true), "Cartella");
+        assert_eq!((nome_del_filtro(None), nome_del_filtro(Some(Genere::Immagine))), (FILTRO_TUTTI, "Immagini"));
+    }
+
+    /// 0.12.0: per «Ultimo utilizzo» contano le aperture in Tascabile. I recenti dati alla
+    /// sezione rimettono in ordine la cartella aperta; un documento arrivato da un'altra app non
+    /// è un file delle cartelle e non conta; il filtro chiude la selezione.
+    #[test]
+    fn le_aperture_in_tascabile_contano_per_l_ultimo_utilizzo() {
+        let (mut g, file, radice) = sezione_con_un_file("uso-aperture");
+        let nuovo = radice.join("Download/Nuovo.pdf");
+        std::fs::write(&nuovo, b"%PDF-1.7").unwrap();
+        let alle = |secondi: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secondi);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(alle(1_000)).unwrap();
+        std::fs::File::options().write(true).open(&nuovo).unwrap().set_modified(alle(2_000)).unwrap();
+        g.aggiorna();
+        let nomi = |g: &Gestore| g.voci().unwrap().iter().filter(|v| !v.cartella).map(|v| v.nome.clone()).collect::<Vec<_>>();
+        let nome_del_file = file.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(nomi(&g), ["Nuovo.pdf".to_string(), nome_del_file.clone()]);
+        let recente = |chiave: String, aperto_alle: u64| Recente {
+            chiave,
+            nome: String::new(),
+            tipo: Tipo::Documento,
+            aperto_alle,
+            pagine: None,
+            impronta: None,
+        };
+        g.imposta_aperti(&[recente(file.to_string_lossy().into_owned(), 3_000), recente("content://altra.app/documento/7".into(), 9_000)]);
+        assert_eq!(nomi(&g), [nome_del_file.clone(), "Nuovo.pdf".to_string()]);
+        assert_eq!(g.aperti.len(), 1, "un documento arrivato da un'altra app non è un file delle cartelle");
+        // Con un altro ordine le aperture non spostano niente.
+        g.scegli_ordine(Ordine::per(Chiave::Nome));
+        g.imposta_aperti(&[]);
+        assert_eq!(nomi(&g), ["Nuovo.pdf".to_string(), nome_del_file]);
+        // Il filtro chiude la selezione: toccherebbe file che non si vedono più.
+        g.cambia_scelta(&file);
+        assert!(g.scelti().is_some());
+        g.scegli_filtro(Some(Genere::Pdf));
+        assert!(g.scelti().is_none());
+        assert_eq!(g.filtro(), Some(Genere::Pdf));
+    }
+
+    /// Giro di audit 6 del 13/12: in «Tutti i file» senza filtro i documenti non escono dal tetto
+    /// per colpa delle foto. Un documento vecchio e più foto recenti del tetto: il documento c'è
+    /// ancora, insieme alle foto più recenti; col filtro delle immagini ci sono solo loro.
+    #[test]
+    fn in_tutti_i_file_le_foto_non_cacciano_i_documenti() {
+        let (radice, _) = radice_di_prova("tutti-foto-e-documenti");
+        let dcim = radice.join("DCIM");
+        std::fs::create_dir_all(&dcim).unwrap();
+        let alle = |secondi: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secondi);
+        let scrivi = |p: PathBuf, quando: u64| {
+            std::fs::write(&p, b"x").unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(alle(quando)).unwrap();
+        };
+        scrivi(radice.join("Documents/Tascabile/Verbale vecchio.docx"), 1_000);
+        for i in 0..TUTTI_AL_MASSIMO + 5 {
+            scrivi(dcim.join(format!("IMG_{i:05}.jpg")), 2_000_000 + i as u64);
+        }
+        let tutti = tutti_i_file(&radice, None);
+        assert!(tutti.iter().any(|v| v.nome == "Verbale vecchio.docx"), "il documento è uscito dall'elenco");
+        assert_eq!(tutti.iter().filter(|v| v.genere() == Genere::Immagine).count(), TUTTI_AL_MASSIMO);
+        assert!(tutti.iter().any(|v| v.nome == format!("IMG_{:05}.jpg", TUTTI_AL_MASSIMO + 4)), "manca la foto più recente");
+        assert!(!tutti.iter().any(|v| v.nome == "IMG_00000.jpg"), "la foto più vecchia è oltre il tetto");
+        let foto = tutti_i_file(&radice, Some(Genere::Immagine));
+        assert_eq!(foto.len(), TUTTI_AL_MASSIMO);
+        assert!(foto.iter().all(|v| v.genere() == Genere::Immagine));
+        assert_eq!(tutti_i_file(&radice, Some(Genere::Documento)).len(), 1);
     }
 
     /// Revisione del 12/12, M1: la selezione restava accesa quando la cartella cambiava senza

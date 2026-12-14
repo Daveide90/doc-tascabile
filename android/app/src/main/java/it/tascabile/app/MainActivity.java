@@ -9,8 +9,11 @@ import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -46,7 +49,9 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.MimeTypeMap;
 import android.widget.ImageView;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.core.content.FileProvider;
@@ -75,6 +80,7 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Unica classe Java di Tascabile. Tutto il resto è Rust (libtascabile.so).
@@ -88,6 +94,12 @@ public class MainActivity extends GameActivity {
 
     /** Autorità del FileProvider del manifest: condivide solo getCacheDir()/condivisi/. */
     private static final String AUTORITA_CONDIVISIONE = "it.tascabile.app.condivisione";
+    /**
+     * Autorità di ProviderApriFuori, il fornitore di «Apri con un'altra app»: conosce solo la
+     * memoria condivisa del telefono (res/xml/percorsi_apri_fuori.xml), in sola lettura. È un
+     * fornitore a parte perché quello della condivisione resti stretto com'era.
+     */
+    private static final String AUTORITA_APRI_FUORI = "it.tascabile.app.aprifuori";
 
     // Implementati in Rust (app/src/android_main.rs). Chiamati sul thread principale.
     private static native void nativeImeState(String text, int selStart, int selEnd,
@@ -685,6 +697,114 @@ public class MainActivity extends GameActivity {
     }
 
     /**
+     * Chiamato da Rust sul thread principale: «Apri con un'altra app» (0.12.0). Dà un file della
+     * memoria condivisa a un'altra app, in sola lettura e solo per questa apertura
+     * (FLAG_GRANT_READ_URI_PERMISSION su un indirizzo content:// di ProviderApriFuori). Con
+     * scegli parte l'elenco delle app, senza Tascabile; senza, l'app solita per quel tipo di
+     * file. Il percorso arriva già controllato dal Rust (file_da_aprire_fuori in
+     * crates/platform/src/lib.rs); qui il controllo si ripete sul percorso vero: un file, dentro
+     * la memoria condivisa, in nessuna cartella nascosta. L'altra app parte con
+     * startActivityForResult e il codice dei fogli di condivisione, così si chiude anche lei se
+     * l'app resta via più di due minuti. Alla diagnosi mai il nome né il percorso.
+     */
+    public void tascabileApriConAltraApp(String percorso, boolean scegli, String titolo, String nessunaApp) {
+        try {
+            File file = fileDaAprireFuori(new File(percorso));
+            if (file == null) {
+                nativeDiagnosi("apri fuori: rifiutato dal controllo del Java");
+                return;
+            }
+            Uri uri = FileProvider.getUriForFile(this, AUTORITA_APRI_FUORI, file);
+            String tipo = tipoDalNome(file.getName());
+            Intent vista = new Intent(Intent.ACTION_VIEW);
+            vista.setDataAndType(uri, tipo);
+            // L'URI anche nel ClipData, come per la condivisione: l'elenco delle app riceve il
+            // permesso di lettura insieme all'app scelta.
+            vista.setClipData(ClipData.newRawUri(null, uri));
+            vista.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            // Senza un tipo che Android conosce («*/*») un'app solita non c'è, e a un Intent così
+            // risponde ogni app che dichiara un tipo qualsiasi, Tascabile compreso: parte l'elenco,
+            // da cui Tascabile è tolto, così il file non torna a un'attività di Tascabile.
+            // E se l'app solita per quel tipo fosse proprio Tascabile (un'estensione che il
+            // telefono associa a un tipo dei suoi filtri), parte l'elenco lo stesso.
+            if (scegli || "*/*".equals(tipo) || rispondeTascabile(vista)) {
+                Intent elenco = Intent.createChooser(vista, titolo);
+                elenco.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new ComponentName[] {
+                    new ComponentName(this, MainActivity.class), new ComponentName(this, ApriConActivity.class)
+                });
+                startActivityForResult(elenco, RICHIESTA_CONDIVISIONE);
+            } else {
+                startActivityForResult(vista, RICHIESTA_CONDIVISIONE);
+            }
+        } catch (ActivityNotFoundException e) {
+            nativeDiagnosi("apri fuori: nessuna app per aprirlo (ActivityNotFoundException)");
+            Toast.makeText(this, nessunaApp, Toast.LENGTH_LONG).show();
+        } catch (IllegalArgumentException e) {
+            // Il fornitore non conosce il percorso: i controlli del Rust e del Java non vanno
+            // d'accordo con res/xml/percorsi_apri_fuori.xml.
+            nativeDiagnosi("apri fuori: fuori dalla memoria condivisa (IllegalArgumentException)");
+        } catch (RuntimeException e) {
+            nativeDiagnosi("apri fuori: non aperto (" + e.getClass().getSimpleName() + ")");
+        }
+    }
+
+    /**
+     * A questo Intent risponderebbe un'attività di Tascabile: allora si fa scegliere, senza
+     * Tascabile nell'elenco. Le proprie attività l'app le vede sempre; se risponde un'altra app
+     * (o Android non lo dice) la risposta è no.
+     */
+    private boolean rispondeTascabile(Intent vista) {
+        try {
+            ResolveInfo chi = getPackageManager().resolveActivity(vista, PackageManager.MATCH_DEFAULT_ONLY);
+            return chi != null && chi.activityInfo != null && getPackageName().equals(chi.activityInfo.packageName);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** Le estensioni dei pacchetti di app, come ESTENSIONI_PACCHETTO nel Rust: non si danno a un'altra app. */
+    private static final String[] ESTENSIONI_PACCHETTO = {".apk", ".apks", ".apkm", ".xapk"};
+
+    /**
+     * Il file vero (coi collegamenti risolti) se si può dare a un'altra app: un file che non è
+     * un collegamento, dentro la memoria condivisa del telefono, in nessuna cartella nascosta e
+     * non nascosto lui, e che non è un pacchetto di app. Altrimenti null. Lo stesso controllo di
+     * file_da_aprire_fuori del Rust (crates/platform/src/lib.rs), ripetuto qui perché fra quel
+     * controllo e questa chiamata un'altra app può avere cambiato il file.
+     */
+    private static File fileDaAprireFuori(File file) {
+        try {
+            if (java.nio.file.Files.isSymbolicLink(file.toPath())) return null;
+            File vero = file.getCanonicalFile();
+            String radice = Environment.getExternalStorageDirectory().getCanonicalPath();
+            String p = vero.getPath();
+            if (!vero.isFile() || !p.startsWith(radice + File.separator)) return null;
+            for (String pezzo : p.substring(radice.length() + 1).split(File.separator)) {
+                if (pezzo.startsWith(".")) return null;
+            }
+            // L'estensione si guarda dopo aver tolto in fondo al nome i punti e gli spazi, come
+            // nel Rust: «gioco.apk.» è un pacchetto lo stesso.
+            String nome = vero.getName().toLowerCase(Locale.ROOT).replaceAll("[. ]+$", "");
+            for (String estensione : ESTENSIONI_PACCHETTO) {
+                if (nome.endsWith(estensione)) return null;
+            }
+            return vero;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** Il tipo MIME che Android dà all'estensione del nome; senza un'estensione che conosce, qualsiasi. */
+    private static String tipoDalNome(String nome) {
+        int punto = nome.lastIndexOf('.');
+        if (punto > 0 && punto + 1 < nome.length()) {
+            String tipo = MimeTypeMap.getSingleton().getMimeTypeFromExtension(nome.substring(punto + 1).toLowerCase(Locale.ROOT));
+            if (tipo != null) return tipo;
+        }
+        return "*/*";
+    }
+
+    /**
      * Chiamato da Rust sul thread principale: apre un link esterno di un PDF (pagina web o mail,
      * già controllato e confermato in Rust) nell'app di sistema che lo sa aprire, di solito il
      * browser: la pagina la apre un'altra app (la rete di Tascabile serve solo al timestamp).
@@ -828,6 +948,16 @@ public class MainActivity extends GameActivity {
     }
 
     /**
+     * L'autorità è di un fornitore di Tascabile: il nome del pacchetto, o quel nome seguito da un
+     * punto e altro, senza badare alle maiuscole. Come autorita_nostra nel Rust
+     * (crates/platform/src/lib.rs).
+     */
+    static boolean autoritaNostra(String autorita) {
+        String a = autorita.toLowerCase(Locale.ROOT);
+        return a.equals("it.tascabile.app") || a.startsWith("it.tascabile.app.");
+    }
+
+    /**
      * Copia il file scelto (un'immagine o un PDF) in file, fino a massimo byte: vero se è
      * riuscita; se no il file se ne va.
      */
@@ -838,9 +968,12 @@ public class MainActivity extends GameActivity {
         // l'utente davanti («0@it.tascabile.app.condivisione») è la nostra lo stesso, e Android
         // toglie l'utente prima di aprirla: un'autorità con la «@» non si accetta mai (revisione
         // del 3/11, B1).
+        // Giro di audit 6 del 13/12: nostra è ogni autorità di Tascabile, non solo quella della
+        // condivisione. Il fornitore di «Apri con un'altra app» arriva a tutta la memoria del
+        // telefono, e l'app lo apre con la sua identità.
         String autorita = uri == null ? null : uri.getAuthority();
         if (uri == null || !"content".equals(uri.getScheme()) || autorita == null || autorita.indexOf('@') >= 0
-                || AUTORITA_CONDIVISIONE.equalsIgnoreCase(autorita)) {
+                || autoritaNostra(autorita)) {
             file.delete();
             return false;
         }

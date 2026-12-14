@@ -491,6 +491,29 @@ impl Piattaforma {
         });
     }
 
+    /// «Apri con un'altra app» (0.12.0): un file della memoria condivisa a un'altra app, in sola
+    /// lettura, con un Intent `ACTION_VIEW` (`MainActivity.tascabileApriConAltraApp`). `scegli`:
+    /// con l'elenco delle app invece che con quella solita. `titolo` è quello dell'elenco e
+    /// `nessuna_app` l'avviso se nessuna app lo apre, già nella lingua dell'app. Il file passa
+    /// prima da [`crate::file_da_aprire_fuori`]: se non si può dare, il perché torna a chi chiama.
+    /// Nella diagnosi estensione e misura, mai il nome.
+    pub fn apri_con_altra_app(&self, percorso: &Path, scegli: bool, titolo: &str, nessuna_app: &str) -> Result<(), crate::NonSiApreFuori> {
+        let vero = crate::file_da_aprire_fuori(&self.radice_archivio(), percorso).inspect_err(|e| diagnosi(righe::apri_fuori_no(*e)))?;
+        diagnosi(righe::apri_fuori(&vero, scegli));
+        let (file, titolo, nessuna) = (vero.to_string_lossy().into_owned(), titolo.to_owned(), nessuna_app.to_owned());
+        self.on_activity(move |env, activity| {
+            let (p, t, n) = (env.new_string(&file)?, env.new_string(&titolo)?, env.new_string(&nessuna)?);
+            env.call_method(
+                activity,
+                jni_str!("tascabileApriConAltraApp"),
+                jni_sig!("(Ljava/lang/String;ZLjava/lang/String;Ljava/lang/String;)V"),
+                &[JValue::Object(&p), JValue::Bool(scegli), JValue::Object(&t), JValue::Object(&n)],
+            )?;
+            Ok(())
+        });
+        Ok(())
+    }
+
     /// Un link esterno di un PDF, già confermato da chi legge, all'app di sistema che lo apre (di
     /// solito il browser) con un Intent `ACTION_VIEW` (`MainActivity.tascabileApriIndirizzo`):
     /// la pagina la apre un'altra app (la rete di Tascabile serve solo al timestamp). Solo pagine
@@ -720,6 +743,17 @@ impl Piattaforma {
     /// ascoltatori dei cambi (AOSP, `ClipboardManager.java` e `SystemServiceRegistry.java`). Da
     /// Android 10 risponde null se l'app non ha il fuoco: chiamarla dopo un tocco nell'app.
     pub fn incolla_testo(&self) -> Option<String> {
+        self.incolla(false)
+    }
+
+    /// Come [`incolla_testo`](Self::incolla_testo), per un campo segreto (la password di un PDF
+    /// o di un archivio): nella diagnosi non va nemmeno quanto era lungo il testo (giro di audit
+    /// 6 del 13/12).
+    pub fn incolla_testo_segreto(&self) -> Option<String> {
+        self.incolla(true)
+    }
+
+    fn incolla(&self, segreto: bool) -> Option<String> {
         let testo = self
             .with_activity(|env, activity| {
                 let v = env.call_method(activity, jni_str!("tascabilePaste"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
@@ -735,7 +769,11 @@ impl Piattaforma {
                 None
             });
         let testo = crate::entro_il_tetto_dell_incolla(testo);
-        diagnosi(righe::incolla(testo.as_deref()));
+        if segreto {
+            diagnosi(righe::incolla_segreto(testo.is_some()));
+        } else {
+            diagnosi(righe::incolla(testo.as_deref()));
+        }
         testo
     }
 

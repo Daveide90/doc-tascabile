@@ -1770,6 +1770,17 @@ impl TascabileApp {
         self.avvia_apertura(Da::Recenti, apertura::Richiesta::Recente(r), sorgente, dove, ritrova);
     }
 
+    /// «Apri con un'altra app» (0.12.0): un file della sezione «File» va a un'altra app del
+    /// telefono, in sola lettura. `scegli`: dall'elenco delle app (la voce del menu) invece che
+    /// con quella solita (il tocco su un file che Tascabile non apre). Esce dall'unico punto da
+    /// cui escono i file, `manda_fuori`: con l'app bloccata non parte, e col blocco acceso e
+    /// l'app senza fuoco aspetta il ritorno (giro di audit 6 del 13/12: la prima stesura chiamava
+    /// la piattaforma da qui, fuori dal cancello). Se il file non si può dare (un pacchetto di
+    /// app, un file nascosto o fuori dalla memoria del telefono), lo dice chi lo consegna.
+    fn apri_con_altra_app(&mut self, percorso: &std::path::Path, scegli: bool) {
+        self.manda_fuori(blocco::Uscita::ApriFuori { percorso: percorso.to_path_buf(), scegli });
+    }
+
     fn azione_della_home(&mut self, azione: Azione) {
         match azione {
             Azione::Nuovo => self.nuovo_documento(),
@@ -1777,6 +1788,7 @@ impl TascabileApp {
             Azione::Scansiona => self.apri_scansione(),
             Azione::NascondiDati => self.pseudonimi_dalla_home(),
             Azione::ApriFile { percorso, nome } => self.apri_file(&percorso, &nome),
+            Azione::ApriFuori { percorso, scegli } => self.apri_con_altra_app(&percorso, scegli),
             Azione::ApriRecente(r) => self.apri_recente(r),
             Azione::CondividiRecente(r) => self.condividi_recente(&r),
             Azione::ApriCartella(cartella) => self.apri_in_file(cartella),
@@ -2656,6 +2668,8 @@ impl TascabileApp {
         if self.blocco.bloccata {
             let _ = self.piattaforma.tasti_crudi(ctx);
             let _ = self.piattaforma.take_ime_snapshot();
+            // Nemmeno un gesto fatto su un campo prima del blocco.
+            let _ = tascabile_touch::prendi_gesto_del_campo(ctx);
             return;
         }
         match self.piattaforma.take_open_request() {
@@ -2724,6 +2738,63 @@ impl TascabileApp {
         }
         for t in crudi {
             self.tasto_crudo(t);
+        }
+        self.gesto_nel_campo(ctx);
+    }
+
+    /// Un gesto del dito sul testo di un campo (0.12.0; segnalazione del 13/12: in «Rinomina» il
+    /// testo non si sceglieva e non si copiava): il cursore dove si è toccato, la parola scelta,
+    /// una maniglia trascinata, o una voce della barretta (Taglia, Copia, Incolla, Tutto). Lo
+    /// lascia il disegno del campo; qui si applica a quello che tiene la tastiera, se è lui, e lo
+    /// stato nuovo va alla tastiera come quando il testo cambia da lei. Gli appunti si leggono
+    /// solo per «Incolla». Nella diagnosi il gesto, mai il testo.
+    fn gesto_nel_campo(&mut self, ctx: &egui::Context) {
+        use tascabile_touch::GestoCampo;
+        let Some(richiesta) = tascabile_touch::prendi_gesto_del_campo(ctx) else { return };
+        if self.fuoco != Fuoco::Campo || self.campo_mut().is_none_or(|c| c.id() != richiesta.campo) {
+            return;
+        }
+        // In un campo segreto gli appunti si leggono senza scrivere nella diagnosi quanto sono
+        // lunghi, e la copia letta si azzera appena è entrata nel campo (giro di audit 6 del 13/12).
+        let segreto = self.campo_mut().is_some_and(|c| c.e_segreto());
+        let mut appunti = match (richiesta.gesto == GestoCampo::Incolla, segreto) {
+            (false, _) => None,
+            (true, false) => self.piattaforma.incolla_testo(),
+            (true, true) => self.piattaforma.incolla_testo_segreto(),
+        };
+        let Some(campo) = self.campo_mut() else { return };
+        let fatto = campo.applica(richiesta.gesto, appunti.as_deref());
+        if segreto && let Some(testo) = appunti.as_mut() {
+            tascabile_touch::azzera_il_testo(testo);
+        }
+        let quale = match richiesta.gesto {
+            GestoCampo::Cursore(_) => "cursore col dito",
+            GestoCampo::Parola(_) => "parola scelta",
+            GestoCampo::Capo { .. } => "maniglia",
+            GestoCampo::Taglia => "taglia",
+            GestoCampo::Copia => "copia",
+            GestoCampo::Incolla => "incolla",
+            GestoCampo::SelezionaTutto => "tutto",
+        };
+        // Una maniglia trascinata lascia un gesto a ogni passo: una riga sola per trascinamento.
+        if matches!(richiesta.gesto, GestoCampo::Capo { .. }) {
+            tascabile_platform::diagnosi_raffica("campo: maniglia", "campo: maniglia");
+        } else {
+            diagnosi(format!("campo: {quale}"));
+        }
+        if let Some(testo) = fatto.copiato {
+            self.piattaforma.copia_testo(&testo);
+        }
+        if let Some(st) = fatto.stato {
+            let v = st.versione;
+            self.piattaforma.set_ime_state(st.testo, st.sel.0, st.sel.1, v);
+            if let Some(e) = self.editor_mut() {
+                e.ponte.continua_dalla_versione(v);
+            }
+            self.versioni.continua_dalla_versione(v);
+        }
+        if fatto.cambiato {
+            self.cerca();
         }
     }
 
@@ -2876,6 +2947,10 @@ impl TascabileApp {
         let barra = (!tastiera).then(|| BarraInBasso::posto(zona));
         let sopra = barra.map_or(zona, |b| egui::Rect::from_min_max(zona.min, egui::pos2(zona.right(), b.top())));
         let (home, gestore, sezione) = (&mut self.home, &mut self.gestore, self.sezione);
+        if sezione == Sezione::File {
+            // Per l'ordine «Ultimo utilizzo»: i file aperti in Tascabile, dai recenti.
+            gestore.imposta_aperti(home.recenti());
+        }
         let azione = ui
             .scope_builder(egui::UiBuilder::new().max_rect(sopra), |ui| match sezione {
                 Sezione::Inizio => egui::CentralPanel::no_frame().show(ui, |ui| home.mostra(ui, &contesto)).inner,
@@ -8286,6 +8361,121 @@ mod test {
         assert!(!diag.contains("Verbale") && !diag.contains("Recente 0"), "{diag}");
     }
 
+    /// 0.12.0, segnalazione a voce del 13/12: «quando apro un file, lo voglio rinominare, non mi
+    /// fa evidenziare il testo; se devo fare un copia non me lo fa fare». Il foglio di «Rinomina»
+    /// si apre col nome tutto scelto, e la tastiera lo sa: scrivere lo sostituisce. Una pressione
+    /// lunga (qui il tasto destro) sceglie la parola e apre la barretta: «Copia» mette il testo
+    /// negli appunti, «Tutto» sceglie tutto, «Taglia» svuota, «Incolla» rimette. Nella diagnosi
+    /// i gesti, mai il nome.
+    #[test]
+    fn in_rinomina_il_nome_si_sceglie_si_copia_e_si_incolla() {
+        let (mut h, d) = telefono_con_recenti("rinomina-selezione", 1, &["Recente 0.docx"]);
+        let download = d.join("radice/Download");
+        tocca(&mut h, &home::etichetta_menu("Recente 0"));
+        tocca(&mut h, rinomina::RINOMINA);
+        assert_eq!(h.state().rinomina.campo.selezione(), (0, "Recente 0".len()), "il nome non è tutto scelto");
+        assert!(!h.state().rinomina.campo.barra_aperta());
+        // Scrivere sostituisce il nome scelto.
+        scrivi(&mut h, "Verbale riunione");
+        assert_eq!(h.state().rinomina.campo.testo(), "Verbale riunione");
+        // La pressione lunga sulla prima parola: scelta, con la barretta.
+        let campo = h.get_by_value("Verbale riunione").rect();
+        let pos = egui::pos2(campo.left() + 30.0, campo.center().y);
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        h.run_steps(4);
+        assert_eq!(h.state().rinomina.campo.selezione(), (0, 7));
+        assert!(h.state().rinomina.aperto(), "la pressione lunga ha chiuso il foglio");
+        // «Copia»: negli appunti la parola; il foglio resta aperto e il nome non cambia.
+        h.get_by_label("Copia").click();
+        h.run_steps(4);
+        assert_eq!(h.state().piattaforma.incolla_testo().as_deref(), Some("Verbale"));
+        assert!(h.state().rinomina.aperto() && h.state().rinomina.campo.testo() == "Verbale riunione");
+        assert!(h.query_by_label("Copia").is_none(), "dopo «Copia» la barretta si chiude");
+        // Di nuovo la pressione lunga, «Tutto», «Taglia»: il campo si svuota, tutto il nome negli appunti.
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        h.run_steps(4);
+        h.get_by_label("Tutto").click();
+        h.run_steps(4);
+        assert_eq!(h.state().rinomina.campo.selezione(), (0, 16));
+        h.get_by_label("Taglia").click();
+        h.run_steps(4);
+        assert_eq!(h.state().rinomina.campo.testo(), "");
+        assert_eq!(h.state().piattaforma.incolla_testo().as_deref(), Some("Verbale riunione"));
+        // In fondo al testo la pressione lunga offre «Incolla»: il nome torna, e «Fatto» rinomina.
+        scrivi(&mut h, "Copia di ");
+        let campo = h.get_by_value("Copia di ").rect();
+        let pos = egui::pos2(campo.right() - 20.0, campo.center().y);
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        h.run_steps(4);
+        assert_eq!(h.state().rinomina.campo.selezione(), (9, 9), "un tocco dopo il testo mette il cursore in fondo");
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        h.run_steps(4);
+        h.get_by_label("Incolla").click();
+        h.run_steps(4);
+        assert_eq!(h.state().rinomina.campo.testo(), "Copia di Verbale riunione", "«Incolla» va al cursore, in fondo");
+        tocca(&mut h, rinomina::FATTO);
+        assert!(download.join("Copia di Verbale riunione.docx").is_file() && !download.join("Recente 0.docx").exists());
+        let diag = diagnosi_della_prova();
+        for riga in [
+            "] campo: parola scelta\n",
+            "] campo: copia\n",
+            "] campo: tutto\n",
+            "] campo: taglia\n",
+            "] campo: incolla\n",
+            "] campo: cursore col dito\n",
+        ] {
+            assert!(diag.contains(riga), "manca «{riga}»:\n{diag}");
+        }
+        assert!(!diag.contains("Verbale") && !diag.contains("riunione") && !diag.contains("Recente 0"), "{diag}");
+    }
+
+    /// Giro di audit 6 del 13/12: la barretta dei campi offre «Incolla» anche nei campi segreti, e
+    /// la riga della diagnosi degli appunti scriveva quanti caratteri erano: la lunghezza di una
+    /// password incollata da un gestore di password. Ora per un campo segreto la riga non ha
+    /// numeri; per un campo normale resta com'era.
+    #[test]
+    fn audit_6_incollare_una_password_non_ne_scrive_la_lunghezza() {
+        let (mut h, _d) = telefono_con_recenti("incolla-segreto", 1, &["Recente 0.docx"]);
+        // Un campo segreto con la tastiera: quello della password di un archivio, messo a mano.
+        h.state().piattaforma.copia_testo("dodici lett.");
+        let mut segreto = tascabile_touch::CampoTesto::segreto();
+        segreto.prendi_fuoco(0);
+        let fatto = {
+            let app = h.state_mut();
+            let appunti = app.piattaforma.incolla_testo_segreto();
+            segreto.applica(tascabile_touch::GestoCampo::Incolla, appunti.as_deref())
+        };
+        assert!(fatto.cambiato && segreto.testo() == "dodici lett.");
+        // Un campo normale: il foglio di «Rinomina», con «Incolla» dalla barretta.
+        tocca(&mut h, &home::etichetta_menu("Recente 0"));
+        tocca(&mut h, rinomina::RINOMINA);
+        let campo = h.get_by_value("Recente 0").rect();
+        let pos = egui::pos2(campo.left() + 30.0, campo.center().y);
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        h.run_steps(4);
+        h.get_by_label("Incolla").click();
+        h.run_steps(4);
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] appunti: incollato un testo in un campo segreto\n"), "{diag}");
+        assert_eq!(diag.matches("] appunti: incollati 12 caratteri\n").count(), 1, "solo l'incolla nel campo normale dice la misura:\n{diag}");
+        assert!(!diag.contains("dodici"), "{diag}");
+    }
+
     /// Un documento arrivato con «Apri con» non si rinomina: è dell'altra app.
     #[test]
     fn un_recente_di_un_altra_app_non_si_rinomina() {
@@ -9620,12 +9810,12 @@ mod test {
         tocca(&mut h, "Download");
         // La barra alta col percorso e quello che c'è dentro.
         h.get_by_label("Download");
-        h.get_by_label("1 cartella · 2 file");
-        // I PDF e le presentazioni si aprono; quello che l'app non legge non si vede (richiesta dell'autore, 3/11).
-        for etichetta in ["Bolletta.pdf", "Lezione.pptx"] {
+        h.get_by_label("1 cartella · 3 file");
+        // I PDF e le presentazioni si aprono; dalla 0.12.0 si vede anche quello che l'app non legge
+        // (richiesta dell'autore del 13/12; il 3/11 aveva chiesto il contrario), e va a un'altra app.
+        for etichetta in ["Bolletta.pdf", "Lezione.pptx", "foto.jpg"] {
             assert!(!h.get_by_role_and_label(Role::Button, etichetta).accesskit_node().is_disabled(), "«{etichetta}» è spenta");
         }
-        assert!(h.query_by_label("foto.jpg").is_none(), "«foto.jpg» si vede");
         tocca(&mut h, "Lavoro");
         tocca(&mut h, "..");
         assert_eq!(h.state().gestore.cartella_aperta(), Some(d.join("radice/Download").as_path()));
@@ -9674,11 +9864,12 @@ mod test {
         assert!(acceso(&h, gestore::VISTA_CARTELLE) && !acceso(&h, gestore::VISTA_TUTTI));
         assert!(h.query_by_label("Relazione.docx").is_none());
         tocca(&mut h, gestore::VISTA_TUTTI);
-        // Si leggono su un thread: intanto «Cerco i documenti…».
+        // Si leggono su un thread: intanto «Cerco i file…».
         finche(&mut h, "tutti i file", |h| h.query_by_label(gestore::CERCO_I_DOCUMENTI).is_none());
         h.get_by_role_and_label(Role::Button, "Relazione.docx");
         assert!(h.query_by_label("Lavoro").is_none(), "nella vista di tutti i file le cartelle non ci sono");
-        assert!(h.query_by_label("foto.jpg").is_none());
+        // Dalla 0.12.0 anche i file che l'app non apre.
+        h.get_by_role_and_label(Role::Button, "foto.jpg");
         assert_eq!(std::fs::read_to_string(d.join("app").join(gestore::FILE_VISTA)).unwrap(), "tutti");
         // Il Cerca: il campo, una parola, solo quello che la contiene.
         tocca(&mut h, gestore::CERCA_PULSANTE);
@@ -10442,14 +10633,15 @@ mod test {
         tocca(&mut h, "Download");
         let alto = |h: &Telefono, nome: &str| h.get_by_role_and_label(Role::Button, nome).rect().top();
         assert!(alto(&h, "Beta.pdf") < alto(&h, "Alfa.pdf"), "di base dal più recente");
-        tocca(&mut h, gestore::ORDINE_NOME);
+        ordina_per(&mut h, gestore::ORDINE_NOME);
         assert!(alto(&h, "Alfa.pdf") < alto(&h, "Beta.pdf"));
         tocca(&mut h, INIZIO);
         assert_eq!(h.state().sezione, Sezione::Inizio);
         assert!(h.query_by_role_and_label(Role::Button, "Alfa.pdf").is_none());
         tocca(&mut h, gestore::FILE);
         assert_eq!(h.state().gestore.cartella_aperta(), Some(download.as_path()));
-        assert!(acceso(&h, gestore::ORDINE_NOME) && !acceso(&h, gestore::ORDINE_MODIFICA));
+        h.get_by_role_and_label(Role::Button, gestore::ORDINE_NOME);
+        assert!(h.query_by_role_and_label(Role::Button, gestore::ORDINE_USO).is_none());
         assert!(alto(&h, "Alfa.pdf") < alto(&h, "Beta.pdf"), "l'ordine non è restato");
         // La strada fatta resta anche lei: Indietro torna alla memoria del telefono.
         indietro(&mut h);
@@ -11129,6 +11321,29 @@ mod test {
     /// Vero se il bottone con questa etichetta è acceso (`Button::selected`).
     fn acceso(h: &Telefono, etichetta: &str) -> bool {
         h.get_by_role_and_label(Role::Button, etichetta).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+    }
+
+    /// Tocca l'ultima cosa sullo schermo con questa etichetta: la voce di un menu aperto, quando
+    /// il pulsante che l'ha aperto dice la stessa parola.
+    fn tocca_l_ultima(h: &mut Telefono, etichetta: &str) {
+        h.query_all_by_label(etichetta).last().unwrap_or_else(|| panic!("«{etichetta}» non c'è")).click();
+        h.run_steps(3);
+    }
+
+    /// Nella sezione «File»: apre il menu dell'ordine (il pulsante dice l'ordine di adesso) e
+    /// sceglie `voce`, una chiave o «Inverti l'ordine».
+    fn ordina_per(h: &mut Telefono, voce: &str) {
+        let adesso = gestore::nome_della_chiave(h.state().gestore.ordine().chiave);
+        tocca(h, adesso);
+        tocca_l_ultima(h, voce);
+    }
+
+    /// Nella sezione «File»: apre il menu del filtro (il pulsante dice il filtro di adesso) e
+    /// sceglie `voce`, un genere o «Tutti i tipi».
+    fn filtra_per(h: &mut Telefono, voce: &str) {
+        let adesso = gestore::nome_del_filtro(h.state().gestore.filtro());
+        tocca(h, adesso);
+        tocca_l_ultima(h, voce);
     }
 
     /// Il primo paragrafo del documento nell'Editor.
@@ -12744,42 +12959,52 @@ mod test {
         tocca(&mut h, "Download");
         let alto = |h: &Telefono, nome: &str| h.get_by_role_and_label(Role::Button, nome).rect().top();
         let in_ordine = |h: &Telefono, nomi: &[&str]| nomi.windows(2).all(|c| alto(h, c[0]) < alto(h, c[1]));
-        // Il default: l'ultima modifica, le cartelle in cima.
-        assert!(acceso(&h, gestore::ORDINE_MODIFICA) && !acceso(&h, gestore::ORDINE_NOME));
+        // Il default: l'ultimo utilizzo, le cartelle in cima. Il pulsante dice l'ordine di adesso.
+        h.get_by_role_and_label(Role::Button, gestore::ORDINE_USO);
+        assert_eq!(h.state().gestore.ordine(), tascabile_files::Ordine::default());
         assert!(in_ordine(&h, &["Zeta", "Beta.docx", "Gamma.pdf", "Alfa.pdf"]), "non sono dal più recente");
-        // Per nome.
-        tocca(&mut h, gestore::ORDINE_NOME);
-        assert!(acceso(&h, gestore::ORDINE_NOME) && !acceso(&h, gestore::ORDINE_MODIFICA));
+        // Per nome, dal menu.
+        ordina_per(&mut h, gestore::ORDINE_NOME);
+        h.get_by_role_and_label(Role::Button, gestore::ORDINE_NOME);
         assert!(in_ordine(&h, &["Zeta", "Alfa.pdf", "Beta.docx", "Gamma.pdf"]), "non sono per nome");
         assert_eq!(std::fs::read_to_string(d.join("app").join(gestore::FILE_ORDINE)).unwrap(), "nome");
         // Anche «Tutti i file», nei due ordini.
         tocca(&mut h, gestore::VISTA_TUTTI);
         finche(&mut h, "tutti i file", |h| h.query_by_label(gestore::CERCO_I_DOCUMENTI).is_none());
         assert!(in_ordine(&h, &["Alfa.pdf", "Beta.docx", "Gamma.pdf"]), "tutti i file non sono per nome");
-        tocca(&mut h, gestore::ORDINE_MODIFICA);
+        ordina_per(&mut h, gestore::ORDINE_USO);
         assert!(in_ordine(&h, &["Beta.docx", "Gamma.pdf", "Alfa.pdf"]), "tutti i file non sono dal più recente");
-        // I comandi stanno nello schermo stretto, su una riga.
+        // I comandi stanno nello schermo stretto: le due viste, e sotto l'ordine e il filtro su una riga.
         let schermo = egui::Rect::from_min_size(egui::Pos2::ZERO, misura);
-        for b in [gestore::VISTA_CARTELLE, gestore::VISTA_TUTTI, gestore::ORDINE_MODIFICA, gestore::ORDINE_NOME] {
+        for b in [gestore::VISTA_CARTELLE, gestore::VISTA_TUTTI, gestore::ORDINE_USO, gestore::FILTRO_TUTTI] {
             let r = h.get_by_role_and_label(Role::Button, b).rect();
             assert!(schermo.contains_rect(r), "«{b}» esce dallo schermo: {r:?}");
         }
-        let (modifica, nome) = (
-            h.get_by_role_and_label(Role::Button, gestore::ORDINE_MODIFICA).rect(),
-            h.get_by_role_and_label(Role::Button, gestore::ORDINE_NOME).rect(),
-        );
-        assert!((modifica.center().y - nome.center().y).abs() < 1.0, "le due scelte dell'ordine non sono sulla stessa riga");
+        let (ordine, filtro) =
+            (h.get_by_role_and_label(Role::Button, gestore::ORDINE_USO).rect(), h.get_by_role_and_label(Role::Button, gestore::FILTRO_TUTTI).rect());
+        assert!((ordine.center().y - filtro.center().y).abs() < 1.0, "l'ordine e il filtro non sono sulla stessa riga");
+        // Il menu aperto sta nello schermo, con tutte le sue voci.
+        tocca(&mut h, gestore::ORDINE_USO);
+        for voce in [gestore::ORDINE_NOME, gestore::ORDINE_MISURA, gestore::ORDINE_GENERE, gestore::INVERTI_ORDINE] {
+            let r = h.get_by_label(voce).rect();
+            assert!(schermo.contains_rect(r), "nel menu dell'ordine «{voce}» esce dallo schermo: {r:?}");
+        }
+        // Indietro di Android chiude il menu, senza lasciare la cartella.
+        indietro(&mut h);
+        assert!(h.query_by_label(gestore::INVERTI_ORDINE).is_none(), "Indietro non ha chiuso il menu dell'ordine");
+        assert_eq!(h.state().gestore.cartella_aperta(), Some(download.as_path()));
         // Uscendo e tornando l'ordine resta; e un'app riaperta lo rilegge.
-        tocca(&mut h, gestore::ORDINE_NOME);
+        ordina_per(&mut h, gestore::ORDINE_NOME);
         indietro(&mut h);
         tocca(&mut h, "Download");
-        assert!(acceso(&h, gestore::ORDINE_NOME));
+        h.get_by_role_and_label(Role::Button, gestore::ORDINE_NOME);
         let riaperta = Piattaforma::con_cartelle(d.join("app"), d.join("cache"), d.join("radice"));
         let mut h = telefono_di(TascabileApp::new(riaperta, Instant::now()), misura, 3.0);
         tocca(&mut h, "Download");
-        assert!(acceso(&h, gestore::ORDINE_NOME), "l'app riaperta non ricorda l'ordine");
+        h.get_by_role_and_label(Role::Button, gestore::ORDINE_NOME);
+        assert_eq!(h.state().gestore.ordine(), tascabile_files::Ordine::per(tascabile_files::Chiave::Nome), "l'app riaperta non ricorda l'ordine");
         let diag = diagnosi_della_prova();
-        assert!(diag.contains("] cartella: ordine per nome\n") && diag.contains("] cartella: ordine per ultima modifica\n"), "{diag}");
+        assert!(diag.contains("] cartella: ordine per nome\n") && diag.contains("] cartella: ordine per uso\n"), "{diag}");
         assert!(!diag.contains("Alfa") && !diag.contains("Gamma"), "{diag}");
     }
 
@@ -13768,9 +13993,9 @@ mod test {
             h.get_by_label(&t(gestore::archivio::NON_SI_APRE));
             foto(&mut h, "errore");
             tocca(&mut h, &t(HO_CAPITO));
-            // Revisione del 12/12, M3: la riga dei file che non si vedono, la domanda prima di
-            // eliminare una cartella col conto dei file, l'avviso di «Comprimi» col numero. Una
-            // cartella con dentro soprattutto foto, che la sezione non mostra.
+            // Revisione del 12/12, M3: la domanda prima di eliminare una cartella col conto dei
+            // file, l'avviso di «Comprimi» col numero. Una cartella con dentro soprattutto foto,
+            // che dalla 0.12.0 la sezione mostra.
             let medicazioni = download.join("Medicazioni");
             std::fs::create_dir_all(&medicazioni).unwrap();
             std::fs::write(medicazioni.join("Scheda di medicazione.pdf"), b"scheda").unwrap();
@@ -13780,8 +14005,8 @@ mod test {
             h.state_mut().gestore.aggiorna();
             h.run_steps(4);
             tocca(&mut h, "Medicazioni");
-            h.get_by_label(&tascabile_touch::tf!("{} file che qui non si vedono: seguono la cartella se la sposti o la elimini.", 3));
-            foto(&mut h, "file-che-non-si-vedono");
+            h.get_by_role_and_label(Role::Button, "foto 1.jpg");
+            foto(&mut h, "tutti-i-tipi-di-file");
             indietro(&mut h);
             tocca(&mut h, &gestore::etichetta_menu_cartella("Medicazioni"));
             tocca(&mut h, &t(gestore::ELIMINA));
@@ -13947,20 +14172,220 @@ mod test {
         assert!(h.query_by_label_contains("In tutto").is_none());
     }
 
-    /// Revisione del 12/12, M3 (a): nella cartella aperta, i file che la sezione non mostra (foto,
-    /// video, tutto quello che l'app non apre) non si vedevano e non si dicevano: la cartella
-    /// sembrava vuota. Ora una riga in fondo dice quanti sono e che seguono la cartella.
+    /// Revisione del 12/12, M3 (a): i file che l'app non apre (foto, video) non si vedevano, e
+    /// una riga in fondo diceva quanti erano. Dalla 0.12.0 (richiesta dell'autore del 13/12: «il
+    /// file manager deve leggere tutti i tipi di file») si vedono tutti, e la riga non c'è più.
     #[test]
-    fn una_cartella_dice_quanti_file_non_si_vedono() {
-        let (mut h, radice) = telefono_in_download("cartella-file-che-non-si-vedono");
+    fn una_cartella_mostra_tutti_i_file() {
+        let (mut h, radice) = telefono_in_download("cartella-tutti-i-file");
         aspetta_i_lavori(&mut h);
-        assert!(h.query_by_label_contains("qui non si ved").is_none(), "in Download si vede tutto");
         for i in 0..3 {
             std::fs::write(radice.join(format!("Download/Lavoro/ferita {i}.jpg")), b"jpg").unwrap();
         }
         tocca(&mut h, "Lavoro");
-        h.get_by_label("3 file che qui non si vedono: seguono la cartella se la sposti o la elimini.");
+        for i in 0..3 {
+            h.get_by_role_and_label(Role::Button, &format!("ferita {i}.jpg"));
+        }
+        h.get_by_label("3 file");
+        assert!(h.query_by_label_contains("qui non si ved").is_none());
         assert!(h.query_by_label("Cartella vuota.").is_none(), "la cartella non è vuota");
+    }
+
+    /// Richiesta dell'autore del 13/12: il filtro per tipo. Il pulsante dice il filtro di adesso
+    /// e apre il menu coi generi; scelto «Immagini» restano le cartelle (per entrarci) e le
+    /// immagini, anche in «Tutti i file»; in una cartella senza file di quel genere lo dice;
+    /// «Tutti i tipi» rimette tutto, e così una scorciatoia della Home.
+    #[test]
+    fn il_filtro_lascia_i_file_di_un_solo_tipo() {
+        let (mut h, radice) = telefono_in_download("filtro-per-tipo");
+        aspetta_i_lavori(&mut h);
+        let download = radice.join("Download");
+        for nome in
+            ["ferita.jpg", "schermata.PNG", "medicazione.mp4", "vocale.opus", "Referti.zip", "Bolletta.pdf", "Lavoro/dentro.jpg", "Lavoro/Turni.xlsx"]
+        {
+            std::fs::write(download.join(nome), b"dati").unwrap();
+        }
+        h.state_mut().gestore.aggiorna();
+        h.run_steps(2);
+        let si_vede = |h: &Telefono, nome: &str| h.query_by_role_and_label(Role::Button, nome).is_some();
+        for nome in
+            ["Lavoro", "ferita.jpg", "schermata.PNG", "medicazione.mp4", "vocale.opus", "Referti.zip", "Bolletta.pdf", "Verbale Zanzibar.docx"]
+        {
+            assert!(si_vede(&h, nome), "senza filtro «{nome}» non si vede");
+        }
+        assert!(!acceso(&h, gestore::FILTRO_TUTTI), "senza filtro il pulsante è spento");
+        filtra_per(&mut h, "Immagini");
+        assert_eq!(h.state().gestore.filtro(), Some(tascabile_files::Genere::Immagine));
+        assert!(acceso(&h, "Immagini"), "col filtro il pulsante è acceso e dice il genere");
+        for nome in ["Lavoro", "ferita.jpg", "schermata.PNG"] {
+            assert!(si_vede(&h, nome), "col filtro delle immagini «{nome}» non si vede");
+        }
+        for nome in ["medicazione.mp4", "vocale.opus", "Referti.zip", "Bolletta.pdf", "Verbale Zanzibar.docx"] {
+            assert!(!si_vede(&h, nome), "col filtro delle immagini «{nome}» si vede");
+        }
+        // «Tutti i file»: anche quelle delle sottocartelle, e solo le immagini.
+        tocca(&mut h, gestore::VISTA_TUTTI);
+        finche(&mut h, "tutti i file", |h| h.query_by_label(gestore::CERCO_I_DOCUMENTI).is_none());
+        for nome in ["ferita.jpg", "schermata.PNG", "dentro.jpg"] {
+            assert!(si_vede(&h, nome), "in «Tutti i file» col filtro «{nome}» non si vede");
+        }
+        assert!(!si_vede(&h, "Turni.xlsx") && !si_vede(&h, "Bolletta.pdf"));
+        // Un altro genere: i file delle sottocartelle si rileggono.
+        filtra_per(&mut h, "Fogli");
+        finche(&mut h, "tutti i file", |h| h.query_by_label(gestore::CERCO_I_DOCUMENTI).is_none());
+        assert!(si_vede(&h, "Turni.xlsx") && !si_vede(&h, "dentro.jpg"));
+        // In una cartella senza file di quel genere lo dice, e non dice «vuota».
+        tocca(&mut h, gestore::VISTA_CARTELLE);
+        filtra_per(&mut h, "Video");
+        tocca(&mut h, "Lavoro");
+        h.get_by_label("Nessun file di questo tipo qui.");
+        assert!(h.query_by_label("Cartella vuota.").is_none());
+        // «Tutti i tipi» rimette tutto.
+        filtra_per(&mut h, gestore::FILTRO_TUTTI);
+        assert_eq!(h.state().gestore.filtro(), None);
+        assert!(si_vede(&h, "dentro.jpg") && si_vede(&h, "Turni.xlsx"));
+        // Una scorciatoia della Home apre la cartella senza filtro.
+        filtra_per(&mut h, "Audio");
+        tocca(&mut h, INIZIO);
+        tocca(&mut h, "Download");
+        assert_eq!(h.state().gestore.filtro(), None);
+        assert!(si_vede(&h, "Bolletta.pdf") && si_vede(&h, "vocale.opus"));
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] cartella: filtro Immagine\n") && diag.contains("] cartella: filtro tolto\n"), "{diag}");
+        for parola in ["ferita", "Zanzibar", "Turni", "medicazione"] {
+            assert!(!diag.contains(parola), "«{parola}» nella diagnosi:\n{diag}");
+        }
+    }
+
+    /// Richiesta dell'autore del 13/12: «se l'app non le riesce a leggere le fai aprire con app
+    /// esterne». Un tocco su un file che Tascabile non apre lo dà all'app solita del telefono;
+    /// «Apri con un'altra app» nel menu di ogni file lo dà con l'elenco delle app, anche per un
+    /// PDF. Un pacchetto di app non si dà a nessuno, e lo dice. Nella diagnosi mai il nome.
+    #[test]
+    fn un_file_che_l_app_non_apre_va_a_un_altra_app() {
+        let (mut h, radice) = telefono_in_download("apri-con-un-altra-app");
+        aspetta_i_lavori(&mut h);
+        let download = radice.join("Download");
+        for nome in ["ferita di Mario.jpg", "Bolletta.pdf", "gioco.apk"] {
+            std::fs::write(download.join(nome), b"%PDF-1.7").unwrap();
+        }
+        h.state_mut().gestore.aggiorna();
+        h.run_steps(2);
+        let vero = |nome: &str| std::fs::canonicalize(download.join(nome)).unwrap();
+        // Il tocco: la foto va all'app solita, e Tascabile resta nella cartella.
+        tocca(&mut h, "ferita di Mario.jpg");
+        assert_eq!(h.state().piattaforma.aperti_fuori(), [(vero("ferita di Mario.jpg"), false)]);
+        assert_eq!((h.state().schermata, h.state().sezione), (Schermata::Home, Sezione::File));
+        assert!(h.state().errore.is_none());
+        // Il suo menu comincia da «Apri con un'altra app»: «Apri» non c'è.
+        tocca(&mut h, &home::etichetta_menu_file("ferita di Mario.jpg"));
+        assert!(h.query_by_label("Apri").is_none(), "una foto non ha «Apri»");
+        tocca(&mut h, gestore::APRI_FUORI);
+        assert_eq!(h.state().piattaforma.aperti_fuori().last(), Some(&(vero("ferita di Mario.jpg"), true)));
+        // Un PDF si apre in Tascabile col tocco, e dal menu va a un'altra app.
+        tocca(&mut h, &home::etichetta_menu_file("Bolletta.pdf"));
+        h.get_by_label("Apri");
+        tocca(&mut h, gestore::APRI_FUORI);
+        assert_eq!(h.state().piattaforma.aperti_fuori().last(), Some(&(vero("Bolletta.pdf"), true)));
+        assert_eq!(h.state().schermata, Schermata::Home, "«Apri con un'altra app» non apre il PDF in Tascabile");
+        // Un pacchetto di app: non parte niente, e lo dice.
+        tocca(&mut h, "gioco.apk");
+        assert_eq!(h.state().piattaforma.aperti_fuori().len(), 3);
+        h.get_by_label(gestore::NON_SI_INSTALLA);
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] apri fuori: un file .jpg, 8 byte, con l'app solita\n"), "{diag}");
+        assert!(diag.contains("] apri fuori: un file .pdf, 8 byte, con la scelta dell'app\n"), "{diag}");
+        assert!(diag.contains("] apri fuori: rifiutato (Pacchetto)\n"), "{diag}");
+        for parola in ["Mario", "ferita", "Bolletta", "gioco"] {
+            assert!(!diag.contains(parola), "«{parola}» nella diagnosi:\n{diag}");
+        }
+    }
+
+    /// Giro di audit 6 del 13/12 (ricognizione): «Apri con un'altra app» è un'uscita dall'app come
+    /// la condivisione e la stampa, e passa dallo stesso cancello. Con l'app bloccata non parte,
+    /// e il file, che è l'originale di chi usa l'app e non una copia preparata, resta dov'è. Col
+    /// blocco acceso e l'app senza fuoco aspetta il ritorno, poi parte.
+    #[test]
+    fn apri_con_un_altra_app_non_esce_dall_app_bloccata() {
+        use tascabile_platform::EsitoImpronta;
+        let (piattaforma, d) = piattaforma_di_prova("apri-fuori-bloccata");
+        let download = d.join("radice/Download");
+        std::fs::create_dir_all(&download).unwrap();
+        let foto = download.join("ferita di Mario.jpg");
+        std::fs::write(&foto, b"jpg vero").unwrap();
+        let vero = std::fs::canonicalize(&foto).unwrap();
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        h.state_mut().impostazioni.blocco = true;
+        // Bloccata: niente esce, e l'originale non si tocca.
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Annullata);
+        h.state_mut().blocca();
+        h.state_mut().apri_con_altra_app(&foto, false);
+        h.run_steps(2);
+        assert!(h.state().piattaforma.aperti_fuori().is_empty(), "un file è uscito dall'app bloccata");
+        assert_eq!(std::fs::read(&foto).unwrap(), b"jpg vero", "l'originale è stato toccato");
+        h.state().piattaforma.simula_impronta(EsitoImpronta::Riuscita);
+        tocca(&mut h, blocco::SBLOCCA);
+        h.run_steps(2);
+        assert!(!h.state().blocco.bloccata);
+        h.get_by_label(blocco::USCITA_BUTTATA);
+        // Senza fuoco, col blocco acceso: aspetta il ritorno, poi parte.
+        h.input_mut().focused = false;
+        h.run_steps(2);
+        h.state_mut().apri_con_altra_app(&foto, true);
+        h.run_steps(1);
+        assert!(h.state().piattaforma.aperti_fuori().is_empty(), "con l'app fuori l'apertura aspetta il ritorno");
+        h.input_mut().focused = true;
+        h.run_steps(2);
+        assert_eq!(h.state().piattaforma.aperti_fuori(), [(vero, true)], "trattenuta, non persa");
+        assert!(foto.is_file());
+        let diag = diagnosi_della_prova();
+        assert!(diag.contains("] blocco: apertura con un'altra app non partita, app bloccata\n"), "{diag}");
+        assert!(diag.contains("] blocco: apertura con un'altra app trattenuta fino al ritorno nell'app\n"), "{diag}");
+        assert!(!diag.contains("Mario") && !diag.contains("ferita"), "{diag}");
+    }
+
+    /// Richiesta dell'autore del 13/12: gli ordini tipici di un gestore di file. Per dimensione
+    /// (dal più grande), per tipo, e «Inverti l'ordine» gira il verso; il pulsante cambia icona
+    /// e la scelta resta scritta. «Ultimo utilizzo»: un documento aperto in Tascabile sale in
+    /// cima anche se è stato modificato tanto tempo fa.
+    #[test]
+    fn i_file_si_ordinano_per_dimensione_per_tipo_e_per_ultimo_utilizzo() {
+        let (piattaforma, d) = piattaforma_di_prova("ordine-misura-tipo-uso");
+        let download = d.join("radice/Download");
+        std::fs::create_dir_all(&download).unwrap();
+        let ora = std::time::SystemTime::now();
+        docx(&download.join("Vecchio verbale.docx"), &["Verbale"]);
+        for (nome, byte) in [("grande.mp4", 9_000), ("media.jpg", 500), ("piccolo.pdf", 20)] {
+            std::fs::write(download.join(nome), vec![b'x'; byte]).unwrap();
+        }
+        for (nome, giorni_fa) in [("Vecchio verbale.docx", 400), ("grande.mp4", 3), ("media.jpg", 2), ("piccolo.pdf", 1)] {
+            let f = std::fs::File::options().write(true).open(download.join(nome)).unwrap();
+            f.set_modified(ora - Duration::from_secs(giorni_fa * 86_400)).unwrap();
+        }
+        let mut h = telefono(TascabileApp::new(piattaforma, Instant::now()));
+        tocca(&mut h, "Download");
+        let alto = |h: &Telefono, nome: &str| h.get_by_role_and_label(Role::Button, nome).rect().top();
+        let in_ordine = |h: &Telefono, nomi: &[&str]| nomi.windows(2).all(|c| alto(h, c[0]) < alto(h, c[1]));
+        assert!(in_ordine(&h, &["piccolo.pdf", "media.jpg", "grande.mp4", "Vecchio verbale.docx"]), "non sono dal più recente");
+        // Per dimensione: il video in cima; girato, in fondo.
+        ordina_per(&mut h, gestore::ORDINE_MISURA);
+        assert!(in_ordine(&h, &["grande.mp4", "media.jpg"]) && in_ordine(&h, &["media.jpg", "piccolo.pdf"]), "non sono dal più grande");
+        ordina_per(&mut h, gestore::INVERTI_ORDINE);
+        assert!(in_ordine(&h, &["piccolo.pdf", "media.jpg", "grande.mp4"]), "non sono dal più piccolo");
+        assert_eq!(std::fs::read_to_string(d.join("app").join(gestore::FILE_ORDINE)).unwrap(), "misura inverso");
+        // Per tipo: documenti, PDF, immagini, video. Una chiave nuova riparte dal suo verso solito.
+        ordina_per(&mut h, gestore::ORDINE_GENERE);
+        assert!(in_ordine(&h, &["Vecchio verbale.docx", "piccolo.pdf", "media.jpg", "grande.mp4"]), "non sono per tipo");
+        assert_eq!(std::fs::read_to_string(d.join("app").join(gestore::FILE_ORDINE)).unwrap(), "genere");
+        // Ultimo utilizzo: il verbale vecchio, aperto adesso in Tascabile, sale in cima.
+        ordina_per(&mut h, gestore::ORDINE_USO);
+        assert!(in_ordine(&h, &["piccolo.pdf", "Vecchio verbale.docx"]));
+        tocca(&mut h, "Vecchio verbale.docx");
+        assert_eq!(h.state().schermata, Schermata::Editor);
+        indietro(&mut h);
+        assert_eq!((h.state().schermata, h.state().sezione), (Schermata::Home, Sezione::File));
+        h.run_steps(2);
+        assert!(in_ordine(&h, &["Vecchio verbale.docx", "piccolo.pdf", "media.jpg", "grande.mp4"]), "il documento appena aperto non è in cima");
     }
 
     /// Revisione del 12/12, M3 (c): l'avviso di «Comprimi» diceva solo il nome dello zip; dentro

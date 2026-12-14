@@ -336,6 +336,20 @@ fn schermata_telefono() {
     passi(&mut harness, 12);
     harness.get_by_label(&tr("Fatto"));
     salva(&mut harness, "rinomina");
+    // 0.12.0: il nome si sceglie col dito. Una pressione lunga (qui il tasto destro) sulla seconda
+    // parola: scelta, con le maniglie e la barretta di Taglia, Copia, Incolla e Tutto.
+    let campo = harness.get_by_value("Relazione turno notte").rect();
+    let pos = egui::pos2(campo.left() + 110.0, campo.center().y);
+    harness.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+    }
+    passi(&mut harness, 6);
+    for voce in ["Taglia", "Copia", "Incolla", "Tutto"] {
+        let r = harness.get_by_label(&tr(voce)).rect();
+        assert!(r.left() >= 0.0 && r.right() <= misura().x, "«{voce}» esce dallo schermo: {r:?}");
+    }
+    salva(&mut harness, "rinomina-selezione");
     harness.key_press(egui::Key::BrowserBack);
     passi(&mut harness, 12);
 
@@ -2762,9 +2776,47 @@ fn schermate_del_gestore() {
                 }
                 h.get_by_label("Download").click();
                 passi(&mut h, 6);
-                h.get_by_label(&tr("Ordina per"));
+                h.get_by_label(&tr("Ultimo utilizzo"));
                 barra(&h);
                 foto(&mut h, "file");
+                // 0.12.0: il menu dell'ordine e quello del filtro, a 372 dp nelle tre lingue e in scuro
+                // in italiano. Le voci stanno nello schermo; un tocco fuori li chiude.
+                if dp == 372 && (!scuro || lingua == "it") {
+                    let fuori = egui::pos2(schermo.x / 2.0, schermo.y - 120.0);
+                    let chiudi = |h: &mut Harness<'_, TascabileApp>| {
+                        h.event(egui::Event::PointerButton {
+                            pos: fuori,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Default::default(),
+                        });
+                        h.event(egui::Event::PointerButton {
+                            pos: fuori,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Default::default(),
+                        });
+                        passi(h, 4);
+                    };
+                    h.get_by_label(&tr("Ultimo utilizzo")).click();
+                    passi(&mut h, 4);
+                    for voce in ["Nome", "Dimensione", "Tipo", "Inverti l'ordine"] {
+                        let r = h.get_by_label(&tr(voce)).rect();
+                        assert!(r.left() >= 0.0 && r.right() <= schermo.x + 0.5, "{}: «{voce}» esce dallo schermo {r:?}", nome("file-menu-ordine"));
+                    }
+                    foto(&mut h, "file-menu-ordine");
+                    chiudi(&mut h);
+                    assert!(h.query_by_label(&tr("Inverti l'ordine")).is_none(), "{}: il menu dell'ordine non si è chiuso", nome("file-menu-ordine"));
+                    h.get_by_label(&tr("Tutti i tipi")).click();
+                    passi(&mut h, 4);
+                    for voce in ["Immagini", "Video", "Audio", "Archivi", "Altro"] {
+                        let r = h.get_by_label(&tr(voce)).rect();
+                        assert!(r.left() >= 0.0 && r.right() <= schermo.x + 0.5, "{}: «{voce}» esce dallo schermo {r:?}", nome("file-menu-filtro"));
+                    }
+                    foto(&mut h, "file-menu-filtro");
+                    chiudi(&mut h);
+                    assert!(h.query_by_label(&tr("Immagini")).is_none(), "{}: il menu del filtro non si è chiuso", nome("file-menu-filtro"));
+                }
                 // Le operazioni su un file (compito 14): a 372 dp in chiaro nelle tre lingue, in
                 // italiano anche in scuro e a 412 dp.
                 let operazioni = (dp == 372 && (!scuro || lingua == "it")) || (dp == 412 && !scuro && lingua == "it");
@@ -2804,7 +2856,7 @@ fn schermate_del_gestore() {
                     foto(&mut h, "dettagli");
                     h.key_press(egui::Key::BrowserBack);
                     passi(&mut h, 6);
-                    h.get_by_label(&tr("Ordina per"));
+                    h.get_by_label(&tr("Ultimo utilizzo"));
                     // Il cestino (compito 15): la circolare eliminata davvero, il cestino con lei,
                     // la domanda di «Svuota il cestino»; poi la circolare torna dov'era.
                     let circolare = prova.join("radice/Download/Circolare ferie estive.pdf");
@@ -2841,7 +2893,7 @@ fn schermate_del_gestore() {
                     // La cartella era scorsa fino al cestino: si torna in cima.
                     h.get_by_label(&tr("Nuova cartella")).scroll_to_me();
                     passi(&mut h, 12);
-                    h.get_by_label(&tr("Ordina per"));
+                    h.get_by_label(&tr("Ultimo utilizzo"));
                 }
                 if dp == 372 && !scuro {
                     // Il menu di un file.

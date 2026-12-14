@@ -17,7 +17,10 @@ mod ritrova;
 mod spazio;
 pub mod temporanei;
 
-pub use cartelle::{Ordine, Scorciatoia, Voce, cartella_dell_omonimo, cartella_tascabile, elenca, elenca_tutto, nome_contiene, ordina, scorciatoie};
+pub use cartelle::{
+    Chiave, Ordine, Scorciatoia, Voce, cartella_dell_omonimo, cartella_tascabile, elenca, elenca_tutto, nome_contiene, ordina, ordina_con,
+    scorciatoie,
+};
 pub use cestino::{Buttato, Cestino, GIORNI_NEL_CESTINO, cartella_del_cestino};
 pub use lavoro::{Avanzamento, Conteggi, ErroreCopia, Esito, Motivo, PEZZO, copia_a_pezzi, togli_i_resti};
 pub use metadati::senza_metadati;
@@ -67,14 +70,9 @@ pub const ESTENSIONI_FOGLIO: &[&str] = &["xlsx", "xlsm", "xltx", "xltm", "xls", 
 /// l'ultima estensione («Verbale.docx.zip» è un archivio); un nome che è solo un'estensione
 /// («.docx») non ne ha.
 pub fn tipo_da_nome(nome: &str) -> Tipo {
-    let ultimo = nome.rsplit(['/', '\\']).next().unwrap_or(nome);
-    let Some((base, estensione)) = ultimo.rsplit_once('.') else {
+    let Some(estensione) = estensione_di(nome) else {
         return Tipo::Altro;
     };
-    if base.is_empty() {
-        return Tipo::Altro;
-    }
-    let estensione = estensione.to_ascii_lowercase();
     let e = estensione.as_str();
     if ESTENSIONI_DOCUMENTO.contains(&e) {
         Tipo::Documento
@@ -91,9 +89,132 @@ pub fn tipo_da_nome(nome: &str) -> Tipo {
     }
 }
 
+/// L'ultima estensione di un nome, in minuscolo; un nome che è solo un'estensione non ne ha.
+fn estensione_di(nome: &str) -> Option<String> {
+    let ultimo = nome.rsplit(['/', '\\']).next().unwrap_or(nome);
+    let (base, estensione) = ultimo.rsplit_once('.')?;
+    (!base.is_empty()).then(|| estensione.to_ascii_lowercase())
+}
+
+/// Il genere di un file: decide l'icona e il filtro della sezione «File», che dalla 0.12.0
+/// mostra tutti i file e non solo quelli che l'app apre (richiesta dell'autore del 13/12). I
+/// primi quattro e l'archivio sono i `Tipo` che hanno un modulo; immagini, video e audio l'app
+/// non li apre, li passa a un'altra app. `Tipo` resta com'è: si scrive nei recenti, e una
+/// versione vecchia dell'app deve continuare a leggerli.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Genere {
+    Documento,
+    Pdf,
+    Foglio,
+    Presentazione,
+    Immagine,
+    Video,
+    Audio,
+    Archivio,
+    /// Tutto il resto, cartelle comprese.
+    Altro,
+}
+
+impl Genere {
+    /// Tutti i generi, nell'ordine in cui li mostra il filtro e li mette l'ordine per genere.
+    pub const TUTTI: [Genere; 9] = [
+        Genere::Documento,
+        Genere::Pdf,
+        Genere::Foglio,
+        Genere::Presentazione,
+        Genere::Immagine,
+        Genere::Video,
+        Genere::Audio,
+        Genere::Archivio,
+        Genere::Altro,
+    ];
+
+    /// Il posto del genere nell'ordine per genere.
+    pub(crate) fn posto(self) -> usize {
+        Genere::TUTTI.iter().position(|g| *g == self).unwrap_or(Genere::TUTTI.len())
+    }
+}
+
+/// Estensioni delle immagini: l'app non le apre, le mostra e le passa a un'altra app.
+pub const ESTENSIONI_IMMAGINE: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "avif", "tif", "tiff", "svg", "ico", "dng"];
+
+/// Estensioni dei video.
+pub const ESTENSIONI_VIDEO: &[&str] = &["mp4", "m4v", "mkv", "webm", "mov", "avi", "3gp", "3g2", "mpg", "mpeg", "wmv", "flv"];
+
+/// Estensioni dell'audio: musica, registrazioni, messaggi vocali.
+pub const ESTENSIONI_AUDIO: &[&str] = &["mp3", "m4a", "aac", "ogg", "oga", "opus", "wav", "flac", "amr", "mid", "midi", "wma", "aif", "aiff"];
+
+/// Il genere di un file dalla sua estensione, con le regole di `tipo_da_nome`.
+pub fn genere_da_nome(nome: &str) -> Genere {
+    match tipo_da_nome(nome) {
+        Tipo::Documento => Genere::Documento,
+        Tipo::Pdf => Genere::Pdf,
+        Tipo::Presentazione => Genere::Presentazione,
+        Tipo::Foglio => Genere::Foglio,
+        Tipo::Archivio => Genere::Archivio,
+        Tipo::Altro => {
+            let estensione = estensione_di(nome).unwrap_or_default();
+            let e = estensione.as_str();
+            if ESTENSIONI_IMMAGINE.contains(&e) {
+                Genere::Immagine
+            } else if ESTENSIONI_VIDEO.contains(&e) {
+                Genere::Video
+            } else if ESTENSIONI_AUDIO.contains(&e) {
+                Genere::Audio
+            } else {
+                Genere::Altro
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// Il genere per l'icona e il filtro (0.12.0): i tipi che l'app apre restano loro; immagini,
+    /// video e audio dalle estensioni; il resto, e i nomi senza estensione, «Altro».
+    #[test]
+    fn generi_dalle_estensioni() {
+        for (nome, genere) in [
+            ("Verbale.docx", Genere::Documento),
+            ("referto.PDF", Genere::Pdf),
+            ("conti.xlsx", Genere::Foglio),
+            ("lezione.pptx", Genere::Presentazione),
+            ("tutto.zip", Genere::Archivio),
+            ("IMG_0001.JPG", Genere::Immagine),
+            ("schermata.png", Genere::Immagine),
+            ("foto.heic", Genere::Immagine),
+            ("video.mp4", Genere::Video),
+            ("VID_0001.MOV", Genere::Video),
+            ("vocale.opus", Genere::Audio),
+            ("canzone.mp3", Genere::Audio),
+            ("app.apk", Genere::Altro),
+            ("senza estensione", Genere::Altro),
+            (".jpg", Genere::Altro),
+            ("foto.jpg.zip", Genere::Archivio),
+        ] {
+            assert_eq!(genere_da_nome(nome), genere, "{nome}");
+        }
+        // Nessuna estensione sta in due generi.
+        let tutte = [
+            ESTENSIONI_DOCUMENTO,
+            ESTENSIONI_PDF,
+            ESTENSIONI_PRESENTAZIONE,
+            ESTENSIONI_FOGLIO,
+            ESTENSIONI_IMMAGINE,
+            ESTENSIONI_VIDEO,
+            ESTENSIONI_AUDIO,
+            archivi::ESTENSIONI_ARCHIVIO,
+        ];
+        for (i, a) in tutte.iter().enumerate() {
+            for b in &tutte[i + 1..] {
+                assert!(a.iter().all(|e| !b.contains(e)), "un'estensione in due generi");
+            }
+        }
+        assert_eq!(Genere::Documento.posto(), 0);
+        assert_eq!(Genere::Altro.posto(), 8);
+    }
 
     #[test]
     fn tipi_dalle_estensioni() {

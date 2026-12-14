@@ -8,7 +8,7 @@ use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::{Tipo, tipo_da_nome};
+use crate::{Genere, Tipo, genere_da_nome, tipo_da_nome};
 
 /// Una riga del navigatore: una cartella o un file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,40 +25,99 @@ pub struct Voce {
     pub byte: u64,
 }
 
-/// L'ordine dei file in una cartella del navigatore (richiesta dell'autore del 10/11: «i file
-/// devono essere sortabili per ultima modifica, anzi deve essere il default»).
+impl Voce {
+    /// Il genere del file, per l'icona e il filtro della sezione «File»; una cartella è `Altro`,
+    /// come per il tipo.
+    pub fn genere(&self) -> Genere {
+        if self.cartella { Genere::Altro } else { genere_da_nome(&self.nome) }
+    }
+}
+
+/// Che cosa guarda l'ordine dei file di una cartella (richiesta dell'autore del 13/12: «gli
+/// strumenti più utili, come ultimo utilizzo (default), tipo ecc.»). Ogni chiave ha il suo verso
+/// solito; `Ordine::inverso` lo gira.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Ordine {
-    /// Dal modificato più di recente; a parità, per nome.
+pub enum Chiave {
+    /// Dall'usato più di recente: la data più vicina fra l'ultima modifica e l'ultima apertura
+    /// in Tascabile (vedi `ordina_con`). A parità, per nome.
     #[default]
-    Modifica,
+    Uso,
     /// Per nome, come `elenca`.
     Nome,
+    /// Dal più grande; a parità, per nome.
+    Misura,
+    /// Per genere (documenti, PDF, fogli, slide, immagini, video, audio, archivi, il resto), poi
+    /// per estensione, poi per nome.
+    Genere,
+}
+
+/// L'ordine dei file in una cartella del navigatore: la chiave e il verso. Fino alla 0.11.0 le
+/// scelte erano due, «ultima modifica» (il default, richiesta dell'autore del 10/11) e «nome».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Ordine {
+    pub chiave: Chiave,
+    /// Al contrario del verso solito della chiave: dal meno recente, dalla Z, dal più piccolo.
+    pub inverso: bool,
 }
 
 impl Ordine {
-    /// La parola con cui si scrive nel file delle scelte.
-    pub fn testo(self) -> &'static str {
-        match self {
-            Ordine::Modifica => "modifica",
-            Ordine::Nome => "nome",
-        }
+    /// L'ordine per `chiave`, nel suo verso solito.
+    pub fn per(chiave: Chiave) -> Self {
+        Ordine { chiave, inverso: false }
     }
 
-    /// L'ordine scritto in `testo`; una parola che non si conosce è l'ultima modifica.
+    /// Le parole con cui si scrive nel file delle scelte: la chiave e, se serve, «inverso».
+    pub fn testo(self) -> String {
+        let chiave = match self.chiave {
+            Chiave::Uso => "uso",
+            Chiave::Nome => "nome",
+            Chiave::Misura => "misura",
+            Chiave::Genere => "genere",
+        };
+        if self.inverso { format!("{chiave} inverso") } else { chiave.to_string() }
+    }
+
+    /// L'ordine scritto in `testo`. Una chiave che non si conosce è l'ultimo utilizzo: lo è anche
+    /// «modifica», la parola scritta fino alla 0.11.0.
     pub fn da_testo(testo: &str) -> Self {
-        if testo.trim() == Ordine::Nome.testo() { Ordine::Nome } else { Ordine::Modifica }
+        let mut parole = testo.split_whitespace();
+        let chiave = match parole.next() {
+            Some("nome") => Chiave::Nome,
+            Some("misura") => Chiave::Misura,
+            Some("genere") => Chiave::Genere,
+            _ => Chiave::Uso,
+        };
+        Ordine { chiave, inverso: parole.next() == Some("inverso") }
     }
 }
 
-/// Mette `voci` nell'ordine `ordine`: le cartelle restano prima, per nome; i file dal modificato
-/// più di recente (quelli senza data in fondo; a parità per nome) oppure per nome.
+/// Mette `voci` nell'ordine `ordine`, senza sapere quali file sono stati aperti in Tascabile:
+/// per l'ultimo utilizzo conta solo l'ultima modifica. Vedi `ordina_con`.
 pub fn ordina(voci: &mut [Voce], ordine: Ordine) {
+    ordina_con(voci, ordine, |_| None);
+}
+
+/// Mette `voci` nell'ordine `ordine`. Le cartelle restano prima, per nome (dalla Z solo con
+/// l'ordine per nome girato). I file secondo la chiave; `aperto` dice quando un file è stato
+/// aperto l'ultima volta in Tascabile (dai recenti), e per l'ultimo utilizzo conta la data più
+/// vicina fra quella e l'ultima modifica: Android non dice in modo affidabile quando un file è
+/// stato letto da un'altra app. Un file senza data va in fondo, in tutti e due i versi.
+pub fn ordina_con(voci: &mut [Voce], ordine: Ordine, aperto: impl Fn(&Path) -> Option<SystemTime>) {
     let per_nome = |a: &Voce, b: &Voce| confronta_nomi(&a.nome, &b.nome, !a.cartella);
+    let verso = |o: Ordering| if ordine.inverso { o.reverse() } else { o };
+    let uso = |v: &Voce| v.modificato.max(aperto(&v.percorso));
     voci.sort_by(|a, b| {
-        b.cartella.cmp(&a.cartella).then_with(|| match ordine {
-            Ordine::Modifica if !a.cartella => b.modificato.cmp(&a.modificato).then_with(|| per_nome(a, b)),
-            _ => per_nome(a, b),
+        b.cartella.cmp(&a.cartella).then_with(|| match ordine.chiave {
+            Chiave::Nome => verso(per_nome(a, b)),
+            _ if a.cartella => per_nome(a, b),
+            Chiave::Uso => match (uso(a), uso(b)) {
+                (Some(x), Some(y)) => verso(y.cmp(&x)),
+                (x, y) => y.is_some().cmp(&x.is_some()),
+            }
+            .then_with(|| per_nome(a, b)),
+            Chiave::Misura => verso(b.byte.cmp(&a.byte)).then_with(|| per_nome(a, b)),
+            Chiave::Genere => verso(a.genere().posto().cmp(&b.genere().posto()).then_with(|| naturale(dividi(&a.nome).1, dividi(&b.nome).1)))
+                .then_with(|| per_nome(a, b)),
         })
     });
 }
@@ -318,11 +377,11 @@ mod test {
         assert_eq!(nomi(&elenca(&d).unwrap()), ["Alfa", "zeta", "alfa.txt", "beta.docx", "Bravo.pdf"]);
     }
 
-    /// L'ordine dei file nel navigatore (richiesta dell'autore del 10/11): le cartelle restano
-    /// prima, per nome; i file dal modificato più di recente, e a parità per nome; oppure per
+    /// L'ordine dei file nel navigatore (richieste dell'autore del 10/11 e del 13/12): le cartelle
+    /// restano prima, per nome; i file dall'usato più di recente, e a parità per nome; oppure per
     /// nome. Un file senza data va in fondo. L'ordine si scrive e si rilegge.
     #[test]
-    fn i_file_si_ordinano_per_ultima_modifica_o_per_nome_con_le_cartelle_prima() {
+    fn i_file_si_ordinano_per_ultimo_utilizzo_o_per_nome_con_le_cartelle_prima() {
         use std::time::Duration;
         let d = cartella_di_prova("ordina");
         fs::create_dir(d.join("zeta")).unwrap();
@@ -332,17 +391,84 @@ mod test {
             fs::File::options().write(true).open(d.join(nome)).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secondi)).unwrap();
         }
         let mut voci = elenca(&d).unwrap();
-        assert_eq!(Ordine::default(), Ordine::Modifica);
-        ordina(&mut voci, Ordine::Modifica);
+        assert_eq!(Ordine::default(), Ordine::per(Chiave::Uso));
+        ordina(&mut voci, Ordine::default());
         assert_eq!(nomi(&voci), ["Alfa", "zeta", "beta.docx", "alfa.txt", "carlo.pdf", "Bravo.pdf"]);
-        ordina(&mut voci, Ordine::Nome);
+        ordina(&mut voci, Ordine::per(Chiave::Nome));
         assert_eq!(nomi(&voci), ["Alfa", "zeta", "alfa.txt", "beta.docx", "Bravo.pdf", "carlo.pdf"]);
         voci[2].modificato = None;
-        ordina(&mut voci, Ordine::Modifica);
+        ordina(&mut voci, Ordine::default());
         assert_eq!(nomi(&voci), ["Alfa", "zeta", "beta.docx", "carlo.pdf", "Bravo.pdf", "alfa.txt"]);
-        assert_eq!(Ordine::da_testo(Ordine::Nome.testo()), Ordine::Nome);
-        assert_eq!(Ordine::da_testo(" modifica\n"), Ordine::Modifica);
-        assert_eq!(Ordine::da_testo("boh"), Ordine::Modifica);
+        // Al contrario: dal meno recente; il file senza data resta in fondo, le cartelle in testa.
+        ordina(&mut voci, Ordine { chiave: Chiave::Uso, inverso: true });
+        assert_eq!(nomi(&voci), ["Alfa", "zeta", "Bravo.pdf", "carlo.pdf", "beta.docx", "alfa.txt"]);
+        // Per nome dalla Z: anche le cartelle.
+        ordina(&mut voci, Ordine { chiave: Chiave::Nome, inverso: true });
+        assert_eq!(nomi(&voci), ["zeta", "Alfa", "carlo.pdf", "Bravo.pdf", "beta.docx", "alfa.txt"]);
+    }
+
+    /// «Ultimo utilizzo» (richiesta dell'autore del 13/12): un file aperto in Tascabile dopo la
+    /// sua ultima modifica sale in cima; un'apertura più vecchia della modifica non conta.
+    #[test]
+    fn l_ultimo_utilizzo_conta_anche_le_aperture_in_tascabile() {
+        use std::time::Duration;
+        let d = cartella_di_prova("ordina-uso");
+        file(&d, &["vecchio.pdf", "medio.docx", "nuovo.xlsx"]);
+        let alle = |secondi: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secondi);
+        for (nome, secondi) in [("vecchio.pdf", 1_000), ("medio.docx", 2_000), ("nuovo.xlsx", 3_000)] {
+            fs::File::options().write(true).open(d.join(nome)).unwrap().set_modified(alle(secondi)).unwrap();
+        }
+        let mut voci = elenca(&d).unwrap();
+        let (vecchio, medio) = (d.join("vecchio.pdf"), d.join("medio.docx"));
+        let aperto = |p: &Path| {
+            if p == vecchio {
+                Some(alle(5_000))
+            } else if p == medio {
+                Some(alle(500))
+            } else {
+                None
+            }
+        };
+        ordina_con(&mut voci, Ordine::default(), aperto);
+        assert_eq!(nomi(&voci), ["vecchio.pdf", "nuovo.xlsx", "medio.docx"]);
+        ordina(&mut voci, Ordine::default());
+        assert_eq!(nomi(&voci), ["nuovo.xlsx", "medio.docx", "vecchio.pdf"]);
+    }
+
+    /// Per dimensione (dal più grande) e per genere (richiesta dell'autore del 13/12), nei due versi.
+    #[test]
+    fn i_file_si_ordinano_per_misura_e_per_genere() {
+        let d = cartella_di_prova("ordina-misura");
+        fs::create_dir(d.join("Cartella")).unwrap();
+        for (nome, byte) in [("b.pdf", 30), ("a.pdf", 30), ("foto.jpg", 500), ("nota.txt", 5), ("canzone.mp3", 80), ("film.mp4", 900), ("boh.xyz", 1)]
+        {
+            fs::write(d.join(nome), vec![b'x'; byte]).unwrap();
+        }
+        let mut voci = elenca(&d).unwrap();
+        ordina(&mut voci, Ordine::per(Chiave::Misura));
+        assert_eq!(nomi(&voci), ["Cartella", "film.mp4", "foto.jpg", "canzone.mp3", "a.pdf", "b.pdf", "nota.txt", "boh.xyz"]);
+        ordina(&mut voci, Ordine { chiave: Chiave::Misura, inverso: true });
+        assert_eq!(nomi(&voci), ["Cartella", "boh.xyz", "nota.txt", "a.pdf", "b.pdf", "canzone.mp3", "foto.jpg", "film.mp4"]);
+        ordina(&mut voci, Ordine::per(Chiave::Genere));
+        assert_eq!(nomi(&voci), ["Cartella", "nota.txt", "a.pdf", "b.pdf", "foto.jpg", "film.mp4", "canzone.mp3", "boh.xyz"]);
+        ordina(&mut voci, Ordine { chiave: Chiave::Genere, inverso: true });
+        assert_eq!(nomi(&voci), ["Cartella", "boh.xyz", "canzone.mp3", "film.mp4", "foto.jpg", "a.pdf", "b.pdf", "nota.txt"]);
+    }
+
+    /// L'ordine si scrive e si rilegge; «modifica», scritto fino alla 0.11.0, è l'ultimo utilizzo.
+    #[test]
+    fn l_ordine_si_scrive_e_si_rilegge() {
+        for chiave in [Chiave::Uso, Chiave::Nome, Chiave::Misura, Chiave::Genere] {
+            for inverso in [false, true] {
+                let o = Ordine { chiave, inverso };
+                assert_eq!(Ordine::da_testo(&o.testo()), o);
+            }
+        }
+        assert_eq!(Ordine::da_testo(" modifica\n"), Ordine::default());
+        assert_eq!(Ordine::da_testo("boh"), Ordine::default());
+        assert_eq!(Ordine::da_testo(""), Ordine::default());
+        assert_eq!(Ordine::da_testo("nome\n"), Ordine::per(Chiave::Nome));
+        assert_eq!(Ordine::da_testo("misura inverso"), Ordine { chiave: Chiave::Misura, inverso: true });
     }
 
     #[test]

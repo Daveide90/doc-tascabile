@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ProviderApriFuori (AndroidManifest.xml): «Apri con un'altra app» dà in sola lettura un file
+     della memoria condivisa del telefono, quello che l'utente ha toccato. La cartella privata
+     dell'app non sta qui dentro. MainActivity.tascabileApriConAltraApp controlla il percorso. -->
+<paths>
+    <external-path name="telefono" path="." />
+</paths>

@@ -76,7 +76,8 @@ impl PerCosa {
 
 /// Una cosa che esce dall'app verso un'altra: un file al foglio di condivisione o alla stampa di
 /// sistema, o più file insieme al foglio di condivisione. I file stanno già in una sottocartella
-/// di `condivisi/`, preparati per uscire.
+/// di `condivisi/`, preparati per uscire. Fa eccezione «Apri con un'altra app» (0.12.0), che dà
+/// in sola lettura il file vero della memoria del telefono, senza prepararne una copia.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Uscita {
     Condividi {
@@ -100,6 +101,13 @@ pub(crate) enum Uscita {
         testo: crate::pseudonimi::TestoRiservato,
         titolo: &'static str,
     },
+    /// «Apri con un'altra app» (0.12.0): un file della memoria del telefono va a un'altra app,
+    /// in sola lettura; `scegli`: dall'elenco delle app invece che con quella solita. Il file è
+    /// quello di chi usa l'app, non una copia preparata: se l'uscita non parte non si tocca.
+    ApriFuori {
+        percorso: PathBuf,
+        scegli: bool,
+    },
 }
 
 impl Uscita {
@@ -108,7 +116,8 @@ impl Uscita {
         match self {
             Uscita::Condividi { percorso, .. } | Uscita::Stampa { percorso, .. } => std::slice::from_ref(percorso),
             Uscita::CondividiTanti { percorsi, .. } => percorsi,
-            Uscita::Testo { .. } => &[],
+            // Il file di «Apri con un'altra app» è l'originale: non è «preparato» e non si toglie mai.
+            Uscita::Testo { .. } | Uscita::ApriFuori { .. } => &[],
         }
     }
 
@@ -119,6 +128,7 @@ impl Uscita {
             Uscita::Stampa { .. } => "stampa",
             Uscita::CondividiTanti { .. } => "condivisione di più file",
             Uscita::Testo { .. } => "condivisione di un testo",
+            Uscita::ApriFuori { .. } => "apertura con un'altra app",
         }
     }
 }
@@ -240,8 +250,8 @@ impl TascabileApp {
         }
     }
 
-    /// L'unico punto da cui un file esce dall'app verso un'altra, col foglio di condivisione o con
-    /// la stampa di sistema (audit del 27/11, A3). Il file può arrivare molto dopo il tocco che
+    /// L'unico punto da cui un file esce dall'app verso un'altra, col foglio di condivisione, con
+    /// la stampa di sistema o con «Apri con un'altra app» (audit del 27/11, A3). Il file può arrivare molto dopo il tocco che
     /// l'ha chiesto: lo prepara un thread, e mentre l'app è fuori nessuno lo prende. Con l'app
     /// bloccata non esce niente, e il file preparato si toglie. Col blocco acceso e l'app senza
     /// fuoco aspetta il ritorno: lì si decide se l'app si blocca (e allora non esce) o no (e
@@ -263,6 +273,15 @@ impl TascabileApp {
             Uscita::Stampa { percorso, nome } => self.piattaforma.stampa(&percorso, &nome),
             Uscita::CondividiTanti { percorsi, titolo } => self.piattaforma.condividi_tanti(&percorsi, crate::t(titolo)),
             Uscita::Testo { testo, titolo } => self.piattaforma.condividi_testo(testo.testo(), crate::t(titolo)),
+            Uscita::ApriFuori { percorso, scegli } => {
+                use tascabile_platform::NonSiApreFuori;
+                let (titolo, nessuna) = (crate::t(crate::gestore::APRI_FUORI), crate::t(crate::gestore::NESSUNA_APP));
+                match self.piattaforma.apri_con_altra_app(&percorso, scegli, titolo, nessuna) {
+                    Ok(()) => {}
+                    Err(NonSiApreFuori::Pacchetto) => self.avviso_breve.avvisa(crate::gestore::NON_SI_INSTALLA),
+                    Err(NonSiApreFuori::Fuori | NonSiApreFuori::Nascosto) => self.avviso_breve.avvisa(crate::gestore::NON_SI_APRE_FUORI),
+                }
+            }
         }
     }
 

@@ -31,6 +31,9 @@ struct Finta {
     appunti: Option<String>,
     /// I link esterni aperti, per le prove (mai nella diagnosi).
     indirizzi: Vec<String>,
+    /// I file dati a un'altra app con «Apri con un'altra app», e se con la scelta dell'app, per
+    /// le prove (mai nella diagnosi).
+    aperti_fuori: Vec<(PathBuf, bool)>,
     /// I PDF mandati alla stampa, col nome del lavoro, per le prove (mai nella diagnosi).
     stampe: Vec<(PathBuf, String)>,
     /// I file mandati al foglio di condivisione, col loro tipo MIME, per le prove (mai nella
@@ -275,6 +278,21 @@ impl Piattaforma {
         self.finta.borrow().stampe.clone()
     }
 
+    /// «Apri con un'altra app»: sul telefono il file va a un'altra app in sola lettura; sul PC
+    /// resta la riga della diagnosi (estensione e misura) e, per le prove, il file. Lo stesso
+    /// controllo del telefono ([`crate::file_da_aprire_fuori`]).
+    pub fn apri_con_altra_app(&self, percorso: &Path, scegli: bool, _titolo: &str, _nessuna_app: &str) -> Result<(), crate::NonSiApreFuori> {
+        let vero = crate::file_da_aprire_fuori(&self.radice_archivio(), percorso).inspect_err(|e| diagnosi(righe::apri_fuori_no(*e)))?;
+        diagnosi(righe::apri_fuori(&vero, scegli));
+        self.finta.borrow_mut().aperti_fuori.push((vero, scegli));
+        Ok(())
+    }
+
+    /// Per le prove: i file dati a un'altra app, e se con la scelta dell'app.
+    pub fn aperti_fuori(&self) -> Vec<(PathBuf, bool)> {
+        self.finta.borrow().aperti_fuori.clone()
+    }
+
     /// Un link esterno di un PDF, già confermato: sul telefono va al browser con un Intent di
     /// sistema; sul PC resta la riga della diagnosi, col solo genere dell'indirizzo.
     pub fn apri_indirizzo(&self, indirizzo: &str) {
@@ -423,6 +441,13 @@ impl Piattaforma {
     pub fn incolla_testo(&self) -> Option<String> {
         let testo = crate::entro_il_tetto_dell_incolla(self.finta.borrow().appunti.clone());
         diagnosi(righe::incolla(testo.as_deref()));
+        testo
+    }
+
+    /// Come sul telefono: l'incolla in un campo segreto non dice quanto era lungo il testo.
+    pub fn incolla_testo_segreto(&self) -> Option<String> {
+        let testo = crate::entro_il_tetto_dell_incolla(self.finta.borrow().appunti.clone());
+        diagnosi(righe::incolla_segreto(testo.is_some()));
         testo
     }
 

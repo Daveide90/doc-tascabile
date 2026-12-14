@@ -564,11 +564,27 @@ pub(crate) fn entro_il_tetto_dell_incolla(testo: Option<String>) -> Option<Strin
     }
 }
 
-/// L'autorità del nostro FileProvider (AndroidManifest.xml).
+/// L'autorità del nostro FileProvider della condivisione (AndroidManifest.xml).
 pub const AUTORITA_NOSTRA: &str = "it.tascabile.app.condivisione";
 
+/// Il nome del pacchetto dell'app: ogni autorità di un fornitore di Tascabile è questo nome o
+/// comincia con lui e un punto («it.tascabile.app.condivisione», «it.tascabile.app.aprifuori»,
+/// quelle che le librerie aggiungono al manifesto unito).
+pub const PACCHETTO_NOSTRO: &str = "it.tascabile.app";
+
+/// `autorita` è di un fornitore di Tascabile: il nome del pacchetto, o quel nome seguito da un
+/// punto e altro, senza badare alle maiuscole. Dal giro di audit 6 del 13/12 non si guarda più
+/// una sola autorità: la 0.12.0 ha aggiunto un secondo fornitore («aprifuori», su tutta la
+/// memoria del telefono) e il controllo fatto su un nome solo lo lasciava passare.
+pub fn autorita_nostra(autorita: &str) -> bool {
+    let a = autorita.to_ascii_lowercase();
+    a == PACCHETTO_NOSTRO || a.strip_prefix(PACCHETTO_NOSTRO).is_some_and(|resto| resto.starts_with('.'))
+}
+
 /// Un URI di «Apri con» da aprire: solo content://, che le altre app danno col permesso di
-/// leggerlo, e mai del nostro FileProvider. Il filtro del manifest accetta solo content://, ma
+/// leggerlo, e mai di un fornitore di Tascabile ([`autorita_nostra`]): l'app li apre con la sua
+/// identità, senza bisogno di permessi, e quello di «Apri con un'altra app» arriva a ogni file
+/// della memoria del telefono, cartelle nascoste comprese. Il filtro del manifest accetta solo content://, ma
 /// un'altra app può chiamare l'Activity con un Intent esplicito e un file://, anche di un file
 /// privato di Tascabile (audit del 30/10, problema 4). Il perché va nella diagnosi, l'URI mai.
 pub fn uri_da_aprire(uri: &str) -> Result<(), &'static str> {
@@ -585,7 +601,7 @@ pub fn uri_da_aprire(uri: &str) -> Result<(), &'static str> {
     if autorita.is_empty() {
         return Err("senza autorità");
     }
-    if autorita.eq_ignore_ascii_case(AUTORITA_NOSTRA) {
+    if autorita_nostra(autorita) {
         return Err("nostro FileProvider");
     }
     Ok(())
@@ -671,9 +687,71 @@ pub fn leggi_con_tetto(sorgente: impl std::io::Read, dove: &str) -> Result<Vec<u
     Ok(byte)
 }
 
+/// Perché un file non si dà a un'altra app (`file_da_aprire_fuori`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonSiApreFuori {
+    /// Non è un file vero dentro la memoria condivisa: una cartella, un collegamento, un file che
+    /// non c'è più, o un percorso che porta fuori.
+    Fuori,
+    /// Sta in una cartella nascosta (il cestino dell'app, le miniature di Android), o è nascosto
+    /// lui: la sezione «File» non lo mostra, e non esce.
+    Nascosto,
+    /// Un pacchetto di app: da Tascabile non si installa niente (l'app non chiede il permesso
+    /// `REQUEST_INSTALL_PACKAGES`).
+    Pacchetto,
+}
+
+/// Le estensioni dei pacchetti di app, che non si danno a un'altra app.
+const ESTENSIONI_PACCHETTO: &[&str] = &["apk", "apks", "apkm", "xapk"];
+
+/// Il file ha il nome di un pacchetto di app: l'estensione si guarda dopo aver tolto in fondo al
+/// nome i punti e gli spazi, così «gioco.apk.» e «gioco.apk » non passano per un file qualsiasi
+/// (giro di audit 6 del 13/12).
+fn e_un_pacchetto(file: &std::path::Path) -> bool {
+    let nome = file.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let nome = nome.trim_end_matches(['.', ' ']);
+    ESTENSIONI_PACCHETTO.iter().any(|e| nome.strip_suffix(e).is_some_and(|prima| prima.ends_with('.')))
+}
+
+/// Il file `percorso` si può dare a un'altra app con «Apri con un'altra app» (0.12.0)? Sì se è
+/// un file vero (non una cartella né un collegamento) che, coi collegamenti risolti, sta dentro
+/// `radice` (la memoria condivisa del telefono), in nessuna cartella nascosta, e non è un
+/// pacchetto di app. Torna il percorso vero, l'unico che va a Java: lì il fornitore di file
+/// `ProviderApriFuori` conosce solo la memoria condivisa, e la cartella privata dell'app non ci
+/// sta dentro. Lo stesso controllo si ripete nel Java (`MainActivity.tascabileApriConAltraApp`).
+pub fn file_da_aprire_fuori(radice: &std::path::Path, percorso: &std::path::Path) -> Result<std::path::PathBuf, NonSiApreFuori> {
+    let e_un_file = std::fs::symlink_metadata(percorso).is_ok_and(|m| m.file_type().is_file());
+    let (Ok(radice), Ok(vero)) = (std::fs::canonicalize(radice), std::fs::canonicalize(percorso)) else {
+        return Err(NonSiApreFuori::Fuori);
+    };
+    let Ok(dentro) = vero.strip_prefix(&radice) else {
+        return Err(NonSiApreFuori::Fuori);
+    };
+    if !e_un_file || dentro.as_os_str().is_empty() {
+        return Err(NonSiApreFuori::Fuori);
+    }
+    // A Java il percorso va come testo: un nome che non è UTF-8 arriverebbe cambiato, e lì il
+    // controllo si rifarebbe su un altro nome (giro di audit 6 del 13/12).
+    if vero.to_str().is_none() {
+        return Err(NonSiApreFuori::Fuori);
+    }
+    if dentro.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+        return Err(NonSiApreFuori::Nascosto);
+    }
+    if e_un_pacchetto(&vero) {
+        return Err(NonSiApreFuori::Pacchetto);
+    }
+    Ok(vero)
+}
+
 /// Che genere di indirizzo è un link esterno che il telefono può aprire fuori dall'app: una
 /// pagina web (http, https) o una mail (mailto). Gli altri (file, javascript, intent, tel e ogni
 /// schema sconosciuto) no: None. Il genere va nella diagnosi, l'indirizzo mai.
+///
+/// Un link di posta scritto «mailto://…» non è una mail da proporre (giro di audit 5 del 13/12):
+/// quello che segue le due barre si legge come il nome di un server, non come un destinatario, e
+/// la conferma non lo mostrerebbe, mentre un programma di posta potrebbe prenderlo per un
+/// indirizzo a cui scrivere. E nemmeno uno più lungo di [`LINK_DI_POSTA_AL_MASSIMO`].
 pub fn genere_indirizzo(indirizzo: &str) -> Option<&'static str> {
     let indirizzo = indirizzo.trim();
     let (schema, resto) = indirizzo.split_once(':')?;
@@ -682,10 +760,15 @@ pub fn genere_indirizzo(indirizzo: &str) -> Option<&'static str> {
     }
     match schema.to_ascii_lowercase().as_str() {
         "http" | "https" if resto.starts_with("//") && resto.len() > 2 => Some("pagina web"),
-        "mailto" => Some("posta"),
+        "mailto" if !resto.starts_with("//") && indirizzo.len() <= LINK_DI_POSTA_AL_MASSIMO => Some("posta"),
         _ => None,
     }
 }
+
+/// Quanto può essere lungo, in byte, un link di posta che si propone: destinatari, oggetto e un
+/// testo già scritto ci stanno larghi. Un link di milioni di byte, che un PDF fatto apposta può
+/// portare, non si legge nemmeno (giro di audit 5 del 13/12).
+const LINK_DI_POSTA_AL_MASSIMO: usize = 8192;
 
 /// Un link esterno guardato prima di proporlo.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -712,6 +795,18 @@ pub fn link_esterno(indirizzo: &str) -> Option<LinkEsterno> {
     let genere = genere_indirizzo(indirizzo)?;
     let letto = url::Url::parse(indirizzo.trim()).ok()?;
     let destinazione = if genere == "posta" {
+        // Un link di posta non ha un server: se chi lo legge ne trova uno (o un nome utente, una
+        // password, una porta), c'è un indirizzo che i destinatari mostrati non dicono (giro di
+        // audit 5 del 13/12). `genere_indirizzo` rifiuta già «mailto://»: qui vale comunque sia
+        // scritto.
+        if letto.has_authority() || letto.host().is_some() || !letto.username().is_empty() || letto.password().is_some() || letto.port().is_some() {
+            return None;
+        }
+        // E non ha un frammento (RFC 6068 non ne prevede): quello che segue «#» non si legge fra
+        // i destinatari, ma andrebbe al programma di posta col resto (giro di audit 6 del 13/12).
+        if letto.fragment().is_some() {
+            return None;
+        }
         let destinatari = destinatari_di_posta(&letto);
         if destinatari.len() > DESTINATARI_AL_MASSIMO {
             return None;
@@ -737,6 +832,10 @@ const DESTINATARI_AL_MASSIMO: usize = 10;
 /// del 13/12): divisa com'è scritta, col nome di ogni campo decodificato («%62cc» è «bcc», e
 /// alcune app di posta lo leggono così), e decodificata tutta prima di dividerla («%26» diventa
 /// un «&» per chi fa così). Nel dubbio un destinatario in più nel dialogo, mai uno in meno.
+///
+/// Si ferma al primo destinatario oltre [`DESTINATARI_AL_MASSIMO`]: con quelli il link non si
+/// propone comunque, e togliere i doppioni fra centinaia di migliaia di indirizzi teneva fermo lo
+/// schermo (giro di audit 5 del 13/12: ogni indirizzo si confrontava con tutti quelli di prima).
 fn destinatari_di_posta(link: &url::Url) -> Vec<String> {
     let domanda = link.query().unwrap_or_default();
     let decodificata = senza_percento(domanda);
@@ -756,6 +855,9 @@ fn destinatari_di_posta(link: &url::Url) -> Vec<String> {
         let uno = uno.trim();
         if !uno.is_empty() && !destinatari.iter().any(|gia| gia.eq_ignore_ascii_case(uno)) {
             destinatari.push(uno.to_owned());
+            if destinatari.len() > DESTINATARI_AL_MASSIMO {
+                break;
+            }
         }
     }
     destinatari
@@ -1262,6 +1364,26 @@ mod righe {
         format!("condividi testo: {} caratteri", testo.chars().count())
     }
 
+    /// Un file dato a un'altra app: l'estensione e la misura, mai il nome; `scegli` se si è
+    /// chiesto l'elenco delle app.
+    pub(crate) fn apri_fuori(percorso: &Path, scegli: bool) -> String {
+        let estensione = percorso
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()));
+        let misura = std::fs::metadata(percorso).map_or_else(|e| format!("non leggibile ({:?})", e.kind()), |m| format!("{} byte", m.len()));
+        let come = if scegli { "con la scelta dell'app" } else { "con l'app solita" };
+        match estensione {
+            Some(e) => format!("apri fuori: un file .{e}, {misura}, {come}"),
+            None => format!("apri fuori: un file senza estensione nota, {misura}, {come}"),
+        }
+    }
+
+    /// Un file che non si dà a un'altra app: il perché, mai il nome.
+    pub(crate) fn apri_fuori_no(perche: super::NonSiApreFuori) -> String {
+        format!("apri fuori: rifiutato ({perche:?})")
+    }
+
     pub(crate) fn copia(testo: &str) -> String {
         format!("appunti: copiati {} caratteri", testo.chars().count())
     }
@@ -1272,11 +1394,160 @@ mod righe {
             None => "appunti: niente da incollare".to_string(),
         }
     }
+
+    /// Un «Incolla» in un campo segreto: di una password non si dice nemmeno quanto è lunga
+    /// (giro di audit 6 del 13/12: la riga di `incolla` scriveva il numero dei caratteri).
+    pub(crate) fn incolla_segreto(c_e: bool) -> &'static str {
+        if c_e { "appunti: incollato un testo in un campo segreto" } else { "appunti: niente da incollare" }
+    }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// Giro di audit 6 del 13/12: la 0.12.0 ha un secondo fornitore di file, «aprifuori», che
+    /// arriva a tutta la memoria del telefono. Un «Apri con» con un suo indirizzo, mandato da
+    /// un'altra app, faceva leggere a Tascabile un file qualsiasi, cartelle nascoste comprese:
+    /// il rifiuto guardava una sola autorità. Ora si rifiuta ogni autorità di Tascabile, anche
+    /// scritta coi percento, con le maiuscole o con l'utente davanti. Le altre app passano.
+    #[test]
+    fn audit_6_un_apri_con_non_apre_gli_indirizzi_dei_fornitori_di_tascabile() {
+        for uri in [
+            "content://it.tascabile.app.aprifuori/telefono/Download/prova.pdf",
+            "content://it.tascabile.app.aprifuori/telefono/Documents/Tascabile/.cestino/1/dentro/x.pdf",
+            "content://it%2Etascabile%2Eapp%2Eaprifuori/telefono/x.pdf",
+            "content://IT.Tascabile.App.AprIfuori/telefono/x.pdf",
+            "content://0@it.tascabile.app.aprifuori/telefono/x.pdf",
+            "content://it.tascabile.app.condivisione/condivisi/x.pdf",
+            "content://it.tascabile.app.androidx-startup/x",
+            "content://it.tascabile.app/x",
+        ] {
+            assert_eq!(uri_da_aprire(uri), Err("nostro FileProvider"), "{uri}");
+        }
+        for uri in [
+            "content://com.whatsapp.provider.media/item/42",
+            "content://it.tascabile.application.altra/x.pdf",
+            "content://it.tascabile.appunti/x.pdf",
+            "content://media/external/file/7",
+        ] {
+            assert_eq!(uri_da_aprire(uri), Ok(()), "{uri}");
+        }
+        assert!(autorita_nostra(AUTORITA_NOSTRA) && autorita_nostra("it.tascabile.app.aprifuori") && !autorita_nostra("it.tascabile.appx"));
+        // La riga dell'incolla in un campo segreto non dice quanto era lungo il testo.
+        assert_eq!(righe::incolla_segreto(true), "appunti: incollato un testo in un campo segreto");
+        assert!(!righe::incolla_segreto(true).chars().any(|c| c.is_ascii_digit()));
+    }
+
+    /// Giro di audit 5 del 13/12, due piste sui link di posta dei PDF. Un link «mailto://…» porta
+    /// un indirizzo dove si legge il nome di un server: la conferma non lo mostrava fra i
+    /// destinatari, e un programma di posta poteva prenderlo per uno. Non si propone più, comunque
+    /// sia scritto. Un link con moltissimi destinatari teneva fermo lo schermo al tocco, perché i
+    /// doppioni si toglievano prima di contare: ora un link lungo non si legge, e il conto si
+    /// ferma all'undicesimo destinatario.
+    #[test]
+    fn audit_5_un_mailto_col_server_o_con_troppi_destinatari_non_si_propone() {
+        for link in [
+            "mailto://segreteria@asl.example.x.attacker.invalid?to=segreteria@asl.example",
+            "MAILTO://attacker.invalid/?to=segreteria@asl.example",
+            "mailto://attacker.invalid",
+            "mailto://u:p@attacker.invalid:25?to=a@asl.example",
+        ] {
+            assert_eq!(genere_indirizzo(link), None, "{link}");
+            assert_eq!(link_esterno(link), None, "{link}");
+        }
+        // Un link di posta con un frammento non si propone: lì un destinatario non si leggerebbe.
+        assert_eq!(link_esterno("mailto:segreteria@asl.example#?to=altro@attacker.invalid"), None);
+        // Un link di posta in regola si propone come prima, con tutti i destinatari.
+        let l = link_esterno("mailto:segreteria@asl.example?cc=altro@asl.example&subject=Referto").unwrap();
+        assert_eq!((l.genere, l.destinazione.as_str()), ("posta", "segreteria@asl.example, altro@asl.example"));
+        // Moltissimi destinatari diversi: più lungo del tetto, non si legge nemmeno.
+        let tanti = |n: usize| format!("mailto:{}", (0..n).map(|i| format!("u{i:05}@a.example")).collect::<Vec<_>>().join(","));
+        let lungo = tanti(40_000);
+        assert!(lungo.len() > LINK_DI_POSTA_AL_MASSIMO);
+        let da = std::time::Instant::now();
+        assert_eq!(link_esterno(&lungo), None);
+        // E il conto dei destinatari si ferma appena passa il tetto, senza confrontare ognuno con
+        // tutti quelli di prima: anche letto per intero, un link così finisce subito.
+        let letto = url::Url::parse(&lungo).unwrap();
+        assert_eq!(destinatari_di_posta(&letto).len(), DESTINATARI_AL_MASSIMO + 1);
+        assert!(da.elapsed() < Duration::from_secs(2), "troppo lento: {:?}", da.elapsed());
+        // Sotto il tetto di lunghezza ma con più di dieci destinatari: non si propone, come prima.
+        assert_eq!(link_esterno(&tanti(11)), None);
+        assert!(link_esterno(&tanti(10)).is_some());
+    }
+
+    /// «Apri con un'altra app» (0.12.0): a un'altra app va solo un file vero dentro la memoria
+    /// condivisa. Non una cartella, non un collegamento, non un file fuori (nemmeno passando da
+    /// «..» o da un collegamento), non quello che sta in una cartella nascosta (il cestino
+    /// dell'app), non un pacchetto di app. Nella diagnosi l'estensione e la misura, mai il nome.
+    #[test]
+    fn a_un_altra_app_va_solo_un_file_vero_della_memoria_condivisa() {
+        let d = std::env::temp_dir().join(format!("tascabile-apri-fuori-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let radice = d.join("telefono");
+        std::fs::create_dir_all(radice.join("Documents/Tascabile/.cestino")).unwrap();
+        std::fs::create_dir_all(radice.join("DCIM")).unwrap();
+        std::fs::create_dir_all(d.join("privata")).unwrap();
+        let scrivi = |p: std::path::PathBuf| {
+            std::fs::write(&p, b"dati").unwrap();
+            p
+        };
+        let foto = scrivi(radice.join("DCIM/Mario Rossi.JPG"));
+        let vero = std::fs::canonicalize(&foto).unwrap();
+        assert_eq!(file_da_aprire_fuori(&radice, &foto), Ok(vero.clone()));
+        // Con «..» nel percorso, se arriva allo stesso file dentro la radice, va: conta il vero.
+        assert_eq!(file_da_aprire_fuori(&radice, &radice.join("Documents/../DCIM/Mario Rossi.JPG")), Ok(vero.clone()));
+        // Una cartella, la radice, un file che non c'è.
+        assert_eq!(file_da_aprire_fuori(&radice, &radice.join("DCIM")), Err(NonSiApreFuori::Fuori));
+        assert_eq!(file_da_aprire_fuori(&radice, &radice), Err(NonSiApreFuori::Fuori));
+        assert_eq!(file_da_aprire_fuori(&radice, &radice.join("DCIM/manca.jpg")), Err(NonSiApreFuori::Fuori));
+        // Fuori dalla memoria condivisa: la cartella privata, anche passando da «..».
+        let segreto = scrivi(d.join("privata/firme.json"));
+        assert_eq!(file_da_aprire_fuori(&radice, &segreto), Err(NonSiApreFuori::Fuori));
+        assert_eq!(file_da_aprire_fuori(&radice, &radice.join("../privata/firme.json")), Err(NonSiApreFuori::Fuori));
+        // Un collegamento: né verso fuori né verso un file di dentro.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&segreto, radice.join("DCIM/innocuo.jpg")).unwrap();
+            assert_eq!(file_da_aprire_fuori(&radice, &radice.join("DCIM/innocuo.jpg")), Err(NonSiApreFuori::Fuori));
+            std::os::unix::fs::symlink(&foto, radice.join("DCIM/copia.jpg")).unwrap();
+            assert_eq!(file_da_aprire_fuori(&radice, &radice.join("DCIM/copia.jpg")), Err(NonSiApreFuori::Fuori));
+            // Una cartella che è un collegamento verso fuori: il file vero sta fuori.
+            std::os::unix::fs::symlink(d.join("privata"), radice.join("Scorciatoia")).unwrap();
+            assert_eq!(file_da_aprire_fuori(&radice, &radice.join("Scorciatoia/firme.json")), Err(NonSiApreFuori::Fuori));
+        }
+        // Nel cestino dell'app, o nascosto lui.
+        let buttato = scrivi(radice.join("Documents/Tascabile/.cestino/referto.pdf"));
+        assert_eq!(file_da_aprire_fuori(&radice, &buttato), Err(NonSiApreFuori::Nascosto));
+        let nascosto = scrivi(radice.join("DCIM/.nomedia"));
+        assert_eq!(file_da_aprire_fuori(&radice, &nascosto), Err(NonSiApreFuori::Nascosto));
+        // Un pacchetto di app non si dà a nessuno: da qui non si installa.
+        for nome in ["app.apk", "App.APK", "tante.xapk", "trucco.apk.", "trucco.apk ", "trucco.APK. ."] {
+            let pacchetto = scrivi(radice.join("DCIM").join(nome));
+            assert_eq!(file_da_aprire_fuori(&radice, &pacchetto), Err(NonSiApreFuori::Pacchetto), "{nome}");
+        }
+        // Un nome che finisce come un pacchetto senza esserlo passa: «scapk» non è «.apk».
+        let innocuo = scrivi(radice.join("DCIM/nota.scapk"));
+        assert!(file_da_aprire_fuori(&radice, &innocuo).is_ok());
+        // Un nome che non è UTF-8 non va a Java, dove arriverebbe cambiato.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let strano = radice.join("DCIM").join(std::ffi::OsStr::from_bytes(b"foto\xff.jpg"));
+            if std::fs::write(&strano, b"dati").is_ok() {
+                assert_eq!(file_da_aprire_fuori(&radice, &strano), Err(NonSiApreFuori::Fuori));
+            }
+        }
+        // La diagnosi: estensione e misura, mai il nome; un'estensione strana non si scrive.
+        let riga = righe::apri_fuori(&vero, false);
+        assert_eq!(riga, "apri fuori: un file .jpg, 4 byte, con l'app solita");
+        assert!(!riga.contains("Mario"));
+        let strano = scrivi(radice.join("DCIM/nota.Rossi Mario 1980"));
+        assert_eq!(righe::apri_fuori(&strano, true), "apri fuori: un file senza estensione nota, 4 byte, con la scelta dell'app");
+        assert_eq!(righe::apri_fuori_no(NonSiApreFuori::Nascosto), "apri fuori: rifiutato (Nascosto)");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     /// Il numero che manda Java per la foto: da 1 in su pronte (per più foto dalla galleria, tante
     /// quante il numero, al più 30, nella cartella della richiesta), 0 annullata, sotto zero errore.

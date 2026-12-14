@@ -50,7 +50,7 @@ pub enum Trascinamento {
 }
 
 /// Le due maniglie. Tengono solo quale è presa e con che distanza dal dito.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Maniglie {
     presa: Option<(Maniglia, Vec2)>,
 }

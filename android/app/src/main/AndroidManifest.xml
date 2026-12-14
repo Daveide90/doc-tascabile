@@ -338,5 +338,16 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/percorsi_condivisi" />
         </provider>
+        <!-- «Apri con un'altra app» (0.12.0): un fornitore a parte, per la sola memoria condivisa
+             del telefono e in sola lettura; quello sopra resta per la cartella condivisi/. -->
+        <provider
+            android:name=".ProviderApriFuori"
+            android:authorities="it.tascabile.app.aprifuori"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/percorsi_apri_fuori" />
+        </provider>
     </application>
 </manifest>

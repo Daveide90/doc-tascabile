@@ -452,6 +452,107 @@ fn funzione_rust(sorgente: &str, inizio: &str) -> String {
     sorgente[i..i + sorgente[i..].find("\n    }\n").unwrap()].to_string()
 }
 
+/// 0.12.0, «Apri con un'altra app»: un file della memoria condivisa va a un'altra app in sola
+/// lettura, da un fornitore di file a parte, non esportato, che conosce solo la memoria condivisa;
+/// quello della condivisione resta stretto com'era (la cartella condivisi/ della cache e la foto
+/// della firma). Il percorso si controlla due volte, nel Rust e nel Java, sul file vero. L'altra
+/// app parte col codice dei fogli di condivisione, così si chiude anche lei dopo due minuti
+/// fuori. L'app non chiede di installare pacchetti. Nella diagnosi del Java mai il percorso.
+#[test]
+fn apri_con_un_altra_app_da_un_file_in_sola_lettura_da_un_fornitore_a_parte() {
+    let manifest = android("app/src/main/AndroidManifest.xml");
+    assert_eq!(manifest.matches("<provider").count(), 2, "i fornitori di file sono due");
+    let i = manifest.find(r#"android:name=".ProviderApriFuori""#).expect("manca ProviderApriFuori nel manifest");
+    let voce = &manifest[i..i + manifest[i..].find("</provider>").unwrap()];
+    for pezzo in [
+        r#"android:authorities="it.tascabile.app.aprifuori""#,
+        r#"android:exported="false""#,
+        r#"android:grantUriPermissions="true""#,
+        r#"android:resource="@xml/percorsi_apri_fuori""#,
+    ] {
+        assert!(voce.contains(pezzo), "manca {pezzo}:\n{voce}");
+    }
+    assert!(!manifest.contains("REQUEST_INSTALL_PACKAGES"), "da Tascabile non si installano app");
+    let condivisi = android("app/src/main/res/xml/percorsi_condivisi.xml");
+    assert!(!condivisi.contains("external") && !condivisi.contains("root-path"), "il fornitore della condivisione si è allargato:\n{condivisi}");
+    assert_eq!(condivisi.matches("<cache-path ").count(), 2, "{condivisi}");
+    let fuori = android("app/src/main/res/xml/percorsi_apri_fuori.xml");
+    assert!(fuori.contains(r#"<external-path name="telefono" path="." />"#), "{fuori}");
+    assert_eq!(fuori.matches("-path ").count(), 1, "una radice sola, la memoria condivisa:\n{fuori}");
+    let classe = android("app/src/main/java/it/tascabile/app/ProviderApriFuori.java");
+    assert!(classe.contains("public class ProviderApriFuori extends FileProvider {"), "{classe}");
+
+    let java = android("app/src/main/java/it/tascabile/app/MainActivity.java");
+    assert!(java.contains(r#"private static final String AUTORITA_APRI_FUORI = "it.tascabile.app.aprifuori";"#));
+    let metodo = metodo_java(&java, "public void tascabileApriConAltraApp(");
+    for pezzo in [
+        "File file = fileDaAprireFuori(new File(percorso));",
+        "FileProvider.getUriForFile(this, AUTORITA_APRI_FUORI, file)",
+        "new Intent(Intent.ACTION_VIEW)",
+        "vista.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);",
+        "Intent.EXTRA_EXCLUDE_COMPONENTS",
+        "startActivityForResult(elenco, RICHIESTA_CONDIVISIONE);",
+        "startActivityForResult(vista, RICHIESTA_CONDIVISIONE);",
+        "Toast.makeText(this, nessunaApp, Toast.LENGTH_LONG).show();",
+    ] {
+        assert!(metodo.contains(pezzo), "manca «{pezzo}»:\n{metodo}");
+    }
+    assert!(!metodo.contains("WRITE_URI_PERMISSION"), "l'altra app non deve poter riscrivere il file:\n{metodo}");
+    assert!(!metodo.contains("startActivity("), "niente parte senza il codice dei fogli di condivisione:\n{metodo}");
+    // Senza un tipo noto parte l'elenco, da cui Tascabile è tolto: il file non torna a Tascabile.
+    assert!(metodo.contains(r#"if (scegli || "*/*".equals(tipo) || rispondeTascabile(vista)) {"#), "{metodo}");
+    // Giro di audit 6: in arrivo («Apri con», la scelta di un'immagine o di un PDF) non si apre
+    // nessun indirizzo dei fornitori di Tascabile, nemmeno di quello nuovo, nel Rust e nel Java.
+    let copia = metodo_java(&java, "private boolean copia(Uri uri, File file, long massimo)");
+    assert!(copia.contains("|| autoritaNostra(autorita)) {") && !copia.contains("AUTORITA_CONDIVISIONE.equalsIgnoreCase"), "{copia}");
+    let nostra = metodo_java(&java, "static boolean autoritaNostra(String autorita)");
+    assert!(nostra.contains(r#"a.equals("it.tascabile.app") || a.startsWith("it.tascabile.app.")"#), "{nostra}");
+    let rust = del_progetto("crates/platform/src/lib.rs");
+    assert!(rust.contains(r#"pub const PACCHETTO_NOSTRO: &str = "it.tascabile.app";"#));
+    assert!(rust.contains("if autorita_nostra(autorita) {") && !rust.contains("autorita.eq_ignore_ascii_case(AUTORITA_NOSTRA)"));
+    for autorita in [r#"android:authorities="it.tascabile.app.condivisione""#, r#"android:authorities="it.tascabile.app.aprifuori""#] {
+        assert!(manifest.contains(autorita), "manca {autorita}");
+    }
+    // Le stesse estensioni dei pacchetti nel Rust e nel Java.
+    let piattaforma = del_progetto("crates/platform/src/lib.rs");
+    assert!(piattaforma.contains(r#"const ESTENSIONI_PACCHETTO: &[&str] = &["apk", "apks", "apkm", "xapk"];"#));
+    assert!(java.contains(r#"private static final String[] ESTENSIONI_PACCHETTO = {".apk", ".apks", ".apkm", ".xapk"};"#));
+    // E l'uscita passa dall'unico cancello: l'app non chiama la piattaforma da nessun'altra parte.
+    let app = del_progetto("app/src/lib.rs");
+    let blocco = del_progetto("app/src/blocco.rs");
+    assert!(
+        !app.contains(".apri_con_altra_app(percorso, scegli,") && !app.contains("piattaforma.apri_con_altra_app("),
+        "«Apri con un'altra app» fuori da manda_fuori"
+    );
+    assert_eq!(blocco.matches("self.piattaforma.apri_con_altra_app(").count(), 1);
+    assert!(app.contains("self.manda_fuori(blocco::Uscita::ApriFuori {"));
+    assert!(!metodo.contains("AUTORITA_CONDIVISIONE"), "il fornitore è quello a parte:\n{metodo}");
+    let controllo = metodo_java(&java, "private static File fileDaAprireFuori(");
+    for pezzo in [
+        "if (java.nio.file.Files.isSymbolicLink(file.toPath())) return null;",
+        "file.getCanonicalFile()",
+        "Environment.getExternalStorageDirectory().getCanonicalPath()",
+        "!vero.isFile() || !p.startsWith(radice + File.separator)",
+        r#"if (pezzo.startsWith(".")) return null;"#,
+        r#"String nome = vero.getName().toLowerCase(Locale.ROOT).replaceAll("[. ]+$", "");"#,
+        "if (nome.endsWith(estensione)) return null;",
+        "return vero;",
+    ] {
+        assert!(controllo.contains(pezzo), "manca «{pezzo}»:\n{controllo}");
+    }
+    // Nella diagnosi del Java solo parole fisse e il tipo dell'errore.
+    for riga in metodo.lines().filter(|r| r.contains("nativeDiagnosi(")) {
+        for vietato in ["percorso", "getName", "getPath", "getMessage", "uri"] {
+            assert!(!riga.contains(vietato), "la diagnosi del Java scrive «{vietato}»: {riga}");
+        }
+    }
+    // Nel Rust il percorso passa dal controllo, e a Java va quello vero.
+    let rs = del_progetto("crates/platform/src/android.rs");
+    let funzione = funzione_rust(&rs, "    pub fn apri_con_altra_app(");
+    assert!(funzione.contains("crate::file_da_aprire_fuori(&self.radice_archivio(), percorso)"), "{funzione}");
+    assert!(funzione.contains("vero.to_string_lossy()") && funzione.contains("jni_str!(\"tascabileApriConAltraApp\")"), "{funzione}");
+}
+
 /// Piano del gestore dei file, compito 11. `tascabileSegnala` passa i file di un lavoro all'indice
 /// di Android (`MediaScannerConnection.scanFile`) su un thread suo, come `segnalaIFileNuovi`, e
 /// alla diagnosi dice solo che cosa non è andato, mai quali file. `tascabileCondividiTanti`

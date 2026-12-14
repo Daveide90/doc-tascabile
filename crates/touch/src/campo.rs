@@ -1,11 +1,93 @@
 //! Il campo di testo con la tastiera vera: quando ha il fuoco riceve lui gli stati della
 //! tastiera al posto del documento. Chi lo usa (l'app) tiene il fuoco e smista gli stati.
+//!
+//! Dalla 0.12.0 il testo del campo si tocca (segnalazione del 13/12: in «Rinomina» il testo «non
+//! si evidenzia» e non si copia): un tocco mette il cursore dove tocca il dito; un doppio tocco o
+//! una pressione lunga scelgono la parola e aprono la barretta di Taglia, Copia, Incolla e Tutto
+//! (quella dell'Editor), con le due maniglie per allargare la selezione. Il disegno non cambia il
+//! campo: lascia un gesto ([`GestoCampo`]) nella memoria di egui, e chi tiene il fuoco (l'app) lo
+//! prende con [`prendi_gesto_del_campo`], lo applica ([`CampoTesto::applica`]) e dà lo stato nuovo
+//! alla tastiera, come fa per quelli che arrivano da lei.
 
-use egui::{Color32, Rect, Response, Sense, Stroke, StrokeKind, Ui, vec2};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use egui::text::CCursor;
+use egui::{Color32, Context, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+
+use crate::barre::BarraContesto;
 use crate::icone;
+use crate::maniglie::{Bordo, Maniglia, Maniglie, Trascinamento};
 use crate::pulsanti::PulsanteIcona;
 use crate::tema::{self, Carattere};
+
+/// Un gesto del dito sul testo di un campo, o una voce della sua barretta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GestoCampo {
+    /// Un tocco: il cursore va al byte del testo.
+    Cursore(usize),
+    /// Un doppio tocco o una pressione lunga: la parola a quel byte, e la barretta.
+    Parola(usize),
+    /// Una maniglia trascinata: quel capo della selezione va al byte.
+    Capo {
+        inizio: bool,
+        a: usize,
+    },
+    Taglia,
+    Copia,
+    Incolla,
+    SelezionaTutto,
+}
+
+/// Un gesto, e il campo su cui è stato fatto ([`CampoTesto::id`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RichiestaCampo {
+    pub campo: u64,
+    pub gesto: GestoCampo,
+}
+
+/// Che cosa ha fatto un gesto applicato al campo ([`CampoTesto::applica`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applicato {
+    /// Lo stato nuovo da dare alla tastiera, se il testo o la selezione sono cambiati e il campo
+    /// ha il fuoco.
+    pub stato: Option<StatoCampo>,
+    /// Il testo da mettere negli appunti (Taglia, Copia). Mai da un campo segreto.
+    pub copiato: Option<String>,
+    /// Il testo del campo è cambiato (Taglia, Incolla).
+    pub cambiato: bool,
+}
+
+/// Dove sta, nella memoria di egui, il gesto dell'ultimo disegno.
+const GESTO: &str = "gesto_del_campo_di_testo";
+
+/// Le lettere che un «Incolla» mette al più in un campo: un nome, una parola da cercare, una
+/// password; non un documento.
+const INCOLLA_AL_MASSIMO: usize = 4096;
+
+/// Le voci della barretta: le stesse parole di quella dell'Editor.
+pub const TAGLIA: &str = "Taglia";
+pub const COPIA: &str = "Copia";
+pub const INCOLLA: &str = "Incolla";
+pub const TUTTO: &str = "Tutto";
+
+/// Il numero del prossimo campo.
+static PROSSIMO_CAMPO: AtomicU64 = AtomicU64::new(1);
+
+fn chiedi(ctx: &Context, campo: u64, gesto: GestoCampo) {
+    ctx.data_mut(|d| d.insert_temp(Id::new(GESTO), RichiestaCampo { campo, gesto }));
+    ctx.request_repaint();
+}
+
+/// Il gesto fatto su un campo nell'ultimo disegno, se c'è: lo prende chi tiene il fuoco, una
+/// volta sola, e lo applica al campo che ha quel numero.
+pub fn prendi_gesto_del_campo(ctx: &Context) -> Option<RichiestaCampo> {
+    let id = Id::new(GESTO);
+    ctx.data_mut(|d| {
+        let richiesta = d.get_temp::<RichiestaCampo>(id);
+        d.remove::<RichiestaCampo>(id);
+        richiesta
+    })
+}
 
 /// Testo e selezione da dare alla tastiera, con la selezione in unità UTF-16 come la vuole
 /// Android, e la versione dello stato.
@@ -32,7 +114,6 @@ pub struct Ricevuto {
 }
 
 /// Un campo di testo di una riga (Trova, il nome di un file, la password di un PDF).
-#[derive(Default)]
 pub struct CampoTesto {
     testo: String,
     /// La selezione in byte del testo.
@@ -48,6 +129,16 @@ pub struct CampoTesto {
     /// Gli a capo restano nel testo e non sono Invio (un campo a più righe di un modulo, una
     /// nota): si conferma con «Fatto».
     a_piu_righe: bool,
+    /// Il numero del campo, diverso per ognuno: dice di chi è un gesto del dito ([`RichiestaCampo`]).
+    id: u64,
+    /// La barretta di Taglia, Copia e Incolla è aperta, con le maniglie della selezione.
+    barra: bool,
+}
+
+impl Default for CampoTesto {
+    fn default() -> Self {
+        Self::fatto(false, false, false)
+    }
 }
 
 /// Senza il testo, che può essere una password o una parola cercata.
@@ -116,7 +207,26 @@ impl CampoTesto {
     /// Un campo vuoto, senza fuoco, di questo genere. Coi campi scritti uno per uno: con `Drop`
     /// (l'azzeramento dei campi segreti) `..Self::default()` non si può più usare.
     fn fatto(cifre: bool, segreto: bool, a_piu_righe: bool) -> Self {
-        Self { testo: String::new(), sel: (0, 0), versione: 0, fuoco: false, cifre, segreto, a_piu_righe }
+        let id = PROSSIMO_CAMPO.fetch_add(1, Ordering::Relaxed);
+        Self { testo: String::new(), sel: (0, 0), versione: 0, fuoco: false, cifre, segreto, a_piu_righe, id, barra: false }
+    }
+
+    /// Lo stesso campo con dentro `testo`, tutto scelto: un nome da cambiare (il foglio di
+    /// «Rinomina»). Scrivere lo sostituisce, un tocco mette il cursore e toglie la selezione.
+    pub fn con_testo_scelto(mut self, testo: &str) -> Self {
+        self.testo = testo.to_string();
+        self.sel = (0, self.testo.len());
+        self
+    }
+
+    /// Il numero del campo: quello dei gesti fatti su di lui ([`RichiestaCampo::campo`]).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// La barretta di Taglia, Copia e Incolla è aperta.
+    pub fn barra_aperta(&self) -> bool {
+        self.barra
     }
 
     /// Lo stesso campo con dentro `testo` e il cursore in fondo: un valore da cambiare (il campo
@@ -157,6 +267,7 @@ impl CampoTesto {
     /// Il fuoco passa ad altri: gli stati che arrivano dopo non sono più del campo.
     pub fn lascia_fuoco(&mut self) {
         self.fuoco = false;
+        self.barra = false;
     }
 
     fn stato(&self) -> StatoCampo {
@@ -192,6 +303,10 @@ impl CampoTesto {
         let (a, b) = (senza(a), senza(b));
         self.sel = (a.min(b), a.max(b));
         let cambiato = nuovo != self.testo;
+        if cambiato {
+            // Si scrive: la barretta si chiude.
+            self.barra = false;
+        }
         if self.segreto {
             azzera(&mut self.testo);
         }
@@ -220,11 +335,148 @@ impl CampoTesto {
             return None;
         }
         self.sel = (b, b);
+        self.barra = false;
         if !self.fuoco {
             return None;
         }
         self.versione += 1;
         Some(self.stato())
+    }
+
+    /// Il byte `b` dentro il testo e all'inizio di una lettera.
+    fn confine(&self, b: usize) -> usize {
+        let mut b = b.min(self.testo.len());
+        while !self.testo.is_char_boundary(b) {
+            b -= 1;
+        }
+        b
+    }
+
+    /// La parola al byte `b`: le lettere e le cifre di seguito intorno a lui (anche se il byte è
+    /// subito dopo la parola); su uno spazio o un segno, quel carattere solo. In fondo al testo,
+    /// dopo uno spazio o un segno, niente: resta il cursore lì, per incollare. Vuoto se il campo
+    /// è vuoto.
+    fn parola_a(&self, b: usize) -> (usize, usize) {
+        let t = &self.testo;
+        let b = self.confine(b);
+        let e_lettera = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\'' | '’');
+        let (qui, prima) = (t[b..].chars().next(), t[..b].chars().next_back());
+        if !qui.is_some_and(e_lettera) && !prima.is_some_and(e_lettera) {
+            return match (qui, prima) {
+                (Some(c), _) => (b, b + c.len_utf8()),
+                (None, _) => (b, b),
+            };
+        }
+        let (mut a, mut z) = (b, b);
+        while let Some(c) = t[..a].chars().next_back().filter(|c| e_lettera(*c)) {
+            a -= c.len_utf8();
+        }
+        while let Some(c) = t[z..].chars().next().filter(|c| e_lettera(*c)) {
+            z += c.len_utf8();
+        }
+        (a, z)
+    }
+
+    /// Il testo scelto; niente se la selezione è vuota o il campo è segreto (una password non si
+    /// copia e non si taglia).
+    fn scelto(&self) -> Option<&str> {
+        if self.segreto || self.sel.0 == self.sel.1 { None } else { self.testo.get(self.sel.0..self.sel.1) }
+    }
+
+    /// Mette `con` al posto del testo scelto (o al cursore), col cursore dopo. In un campo segreto
+    /// i byte del testo di prima si azzerano.
+    fn sostituisci(&mut self, con: &str) {
+        let (a, z) = self.sel;
+        let mut nuovo = String::with_capacity(self.testo.len() - (z - a) + con.len());
+        nuovo.push_str(&self.testo[..a]);
+        nuovo.push_str(con);
+        nuovo.push_str(&self.testo[z..]);
+        if self.segreto {
+            azzera(&mut self.testo);
+        }
+        self.testo = nuovo;
+        self.sel = (a + con.len(), a + con.len());
+    }
+
+    /// Un gesto del dito, o una voce della barretta, applicato al campo. `appunti` è il testo
+    /// degli appunti, che serve solo a «Incolla»: entra senza gli a capo (in un campo di una
+    /// riga) e, in un campo di cifre, con le sole cifre, come quello che arriva dalla tastiera,
+    /// senza caratteri di controllo, e non più di [`INCOLLA_AL_MASSIMO`] lettere. Da un campo segreto non si copia e non si taglia,
+    /// e la «parola» è tutto il testo: i punti non dicono dove finiscono le parole. Torna quello
+    /// che chi tiene il fuoco deve fare: lo stato per la tastiera, il testo per gli appunti.
+    pub fn applica(&mut self, gesto: GestoCampo, appunti: Option<&str>) -> Applicato {
+        let mut esito = Applicato::default();
+        let (sel_di_prima, fine) = (self.sel, self.testo.len());
+        match gesto {
+            GestoCampo::Cursore(b) => {
+                let b = self.confine(b);
+                self.sel = (b, b);
+                self.barra = false;
+            }
+            GestoCampo::Parola(b) => {
+                self.sel = if self.segreto { (0, fine) } else { self.parola_a(b) };
+                self.barra = true;
+            }
+            GestoCampo::Capo { inizio, a } => {
+                // Un capo non scavalca l'altro: resta scelta almeno una lettera.
+                let (s, e) = self.sel;
+                let a = self.confine(a);
+                if inizio {
+                    let ultima = self.testo[..e].chars().next_back().map_or(e, |c| e - c.len_utf8());
+                    self.sel = (a.min(ultima), e);
+                } else {
+                    let prima = self.testo[s..].chars().next().map_or(s, |c| s + c.len_utf8());
+                    self.sel = (s, a.max(prima));
+                }
+                self.barra = true;
+            }
+            GestoCampo::SelezionaTutto => {
+                self.sel = (0, fine);
+                self.barra = true;
+            }
+            GestoCampo::Copia => {
+                esito.copiato = self.scelto().map(str::to_string);
+                self.barra = false;
+            }
+            GestoCampo::Taglia => {
+                esito.copiato = self.scelto().map(str::to_string);
+                if esito.copiato.is_some() {
+                    self.sostituisci("");
+                    esito.cambiato = true;
+                }
+                self.barra = false;
+            }
+            GestoCampo::Incolla => {
+                // Come dalla tastiera: niente a capo in un campo di una riga, solo cifre in un campo
+                // di cifre. In più, niente caratteri di controllo (un testo copiato altrove può
+                // averne, e in un nome di file o in una ricerca non servono): restano solo gli a
+                // capo, dove il campo li tiene. E niente caratteri che girano il verso del testo
+                // (U+202A-202E, U+2066-2069): in un nome di file fanno leggere un'estensione per
+                // un'altra (giro di audit 6 del 13/12).
+                let a_capo = |c: char| matches!(c, '\n' | '\r');
+                let gira_il_verso = |c: char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+                let via = |c: char| {
+                    (!self.a_piu_righe && a_capo(c)) || (c.is_control() && !a_capo(c)) || gira_il_verso(c) || (self.cifre && !c.is_ascii_digit())
+                };
+                let mut pulito: Option<String> = appunti.map(|t| t.chars().filter(|c| !via(*c)).take(INCOLLA_AL_MASSIMO).collect());
+                if let Some(testo) = pulito.as_deref().filter(|p| !p.is_empty()) {
+                    self.sostituisci(testo);
+                    esito.cambiato = true;
+                }
+                // In un campo segreto la copia filtrata del testo incollato non resta in memoria.
+                if self.segreto
+                    && let Some(testo) = pulito.as_mut()
+                {
+                    azzera(testo);
+                }
+                self.barra = false;
+            }
+        }
+        if self.fuoco && (esito.cambiato || self.sel != sel_di_prima) {
+            self.versione += 1;
+            esito.stato = Some(self.stato());
+        }
+        esito
     }
 
     /// Svuota il campo (in un campo segreto coi byte azzerati); con il fuoco, lo stato nuovo da dare
@@ -236,6 +488,7 @@ impl CampoTesto {
             self.testo.clear();
         }
         self.sel = (0, 0);
+        self.barra = false;
         if !self.fuoco {
             return None;
         }
@@ -254,7 +507,7 @@ impl CampoTesto {
         ui.painter().rect(rect, 4.0, v.extreme_bg_color, Stroke::new(bordo.width.max(1.0), bordo.color), StrokeKind::Inside);
         let font = egui::TextStyle::Body.resolve(ui.style());
         let (testo, vuoto_colore, cursore) = (v.text_color(), v.weak_text_color(), v.selection.stroke.color);
-        self.dipingi_testo(ui, rect.shrink2(vec2(10.0, 0.0)), font, [testo, vuoto_colore, cursore], vuoto);
+        self.dipingi_testo(ui, &risposta, rect.shrink2(vec2(10.0, 0.0)), font, [testo, vuoto_colore, cursore], vuoto);
         self.info(&risposta, vuoto);
         risposta
     }
@@ -269,7 +522,8 @@ impl CampoTesto {
         let con_x = !self.testo.is_empty();
         let destra = if con_x { rect.right() - 4.0 - tema::PULSANTE } else { rect.right() - 18.0 };
         let dentro = Rect::from_min_max(egui::pos2(sinistra, rect.top()), egui::pos2(destra, rect.bottom()));
-        self.dipingi_testo(ui, dentro, Carattere::Testo.font(ui.ctx(), 16.0), [tema::inchiostro(), tema::matita(), tema::blu()], vuoto);
+        let font = Carattere::Testo.font(ui.ctx(), 16.0);
+        self.dipingi_testo(ui, &campo, dentro, font, [tema::inchiostro(), tema::matita(), tema::blu()], vuoto);
         self.info(&campo, vuoto);
         let svuota = con_x && {
             let posto = Rect::from_min_size(egui::pos2(destra, rect.center().y - tema::PULSANTE / 2.0), egui::Vec2::splat(tema::PULSANTE));
@@ -296,7 +550,7 @@ impl CampoTesto {
             destra = posto.left() - 8.0;
         }
         let dentro = Rect::from_min_max(egui::pos2(sinistra, rect.top()), egui::pos2(destra.max(sinistra), rect.bottom()));
-        self.dipingi_testo(ui, dentro, Carattere::Testo.font(&ctx, 16.0), [tema::inchiostro(), tema::matita(), tema::blu()], vuoto);
+        self.dipingi_testo(ui, &campo, dentro, Carattere::Testo.font(&ctx, 16.0), [tema::inchiostro(), tema::matita(), tema::blu()], vuoto);
         self.info(&campo, vuoto);
         campo
     }
@@ -308,7 +562,8 @@ impl CampoTesto {
         let (rect, campo) = ui.allocate_exact_size(vec2(ui.available_width().max(tema::PULSANTE), tema::PULSANTE), Sense::click());
         let sinistra = pillola_con(ui, rect, 14.0, icone::EDIT);
         let dentro = Rect::from_min_max(egui::pos2(sinistra, rect.top()), egui::pos2((rect.right() - 16.0).max(sinistra), rect.bottom()));
-        self.dipingi_testo(ui, dentro, Carattere::Testo.font(ui.ctx(), 16.0), [tema::inchiostro(), tema::matita(), tema::blu()], vuoto);
+        let font = Carattere::Testo.font(ui.ctx(), 16.0);
+        self.dipingi_testo(ui, &campo, dentro, font, [tema::inchiostro(), tema::matita(), tema::blu()], vuoto);
         self.info(&campo, vuoto);
         campo
     }
@@ -328,47 +583,117 @@ impl CampoTesto {
         );
         let dentro = Rect::from_min_max(egui::pos2(rect.left() + 16.0, rect.top()), egui::pos2(occhio.left(), rect.bottom()));
         let mostrato = if visibile { self.testo.clone() } else { self.testo.chars().map(|_| PUNTO_SEGRETO).collect() };
-        // Il cursore dopo lo stesso numero di caratteri anche fra i punti.
-        let prima = self.testo.get(..self.sel.1).unwrap_or(&self.testo).chars().count();
-        let cursore = mostrato.char_indices().nth(prima).map_or(mostrato.len(), |(i, _)| i);
+        // Il cursore e la selezione dopo lo stesso numero di caratteri anche fra i punti: lo
+        // fa `dipingi_come`, che conta le lettere.
         let colori = [tema::inchiostro(), tema::matita(), tema::blu()];
-        self.dipingi_come(ui, dentro, Carattere::Testo.font(ui.ctx(), 17.0), colori, vuoto, &mostrato, cursore);
+        let font = Carattere::Testo.font(ui.ctx(), 17.0);
+        self.dipingi_come(ui, &campo, dentro, font, colori, vuoto, &mostrato);
         self.info(&campo, vuoto);
         let (icona, etichetta) = if visibile { (icone::VISIBILITY_OFF, NASCONDI) } else { (icone::VISIBILITY, MOSTRA) };
         let occhio = PulsanteIcona::new(icona, etichetta).colore(tema::matita()).mostra_in(ui, occhio, (tema::PULSANTE / 2.0) as u8).clicked();
         RispostaSegreto { campo, occhio }
     }
 
-    /// Il testo (o `vuoto`, se non c'è) in `dentro`, centrato in altezza, e col fuoco il cursore.
-    /// `colori`: testo, testo vuoto, cursore.
-    fn dipingi_testo(&self, ui: &Ui, dentro: Rect, font: egui::FontId, colori: [Color32; 3], vuoto: &str) {
-        self.dipingi_come(ui, dentro, font, colori, vuoto, &self.testo, self.sel.1);
+    /// Il testo (o `vuoto`, se non c'è) in `dentro`, centrato in altezza, e col fuoco il cursore o
+    /// la selezione. `colori`: testo, testo vuoto, cursore. `risposta` è quella del campo: i tocchi
+    /// sul testo diventano gesti ([`GestoCampo`]).
+    fn dipingi_testo(&self, ui: &mut Ui, risposta: &Response, dentro: Rect, font: egui::FontId, colori: [Color32; 3], vuoto: &str) {
+        self.dipingi_come(ui, risposta, dentro, font, colori, vuoto, &self.testo);
     }
 
-    /// Come `dipingi_testo`, mostrando `mostrato` (il testo, o i suoi punti) col cursore al byte
-    /// `cursore` di `mostrato`.
+    /// Come `dipingi_testo`, mostrando `mostrato`: il testo, o un punto per ogni sua lettera (una
+    /// password). Il cursore e la selezione stanno dopo lo stesso numero di lettere.
+    ///
+    /// Un testo più largo del campo scorre: senza il fuoco resta a vista la fine; col fuoco, il
+    /// cursore, dovunque sia (prima si vedeva sempre la fine, e il cursore stava solo lì).
     #[allow(clippy::too_many_arguments)]
-    fn dipingi_come(&self, ui: &Ui, dentro: Rect, font: egui::FontId, colori: [Color32; 3], vuoto: &str, mostrato: &str, cursore: usize) {
+    fn dipingi_come(&self, ui: &mut Ui, risposta: &Response, dentro: Rect, font: egui::FontId, colori: [Color32; 3], vuoto: &str, mostrato: &str) {
         let [colore_testo, colore_vuoto, colore_cursore] = colori;
         let (testo, colore) = if mostrato.is_empty() { (vuoto, colore_vuoto) } else { (mostrato, colore_testo) };
-        let galley = ui.painter().layout_no_wrap(testo.to_string(), font.clone(), colore);
-        // Il testo lungo scorre verso sinistra perché resti a vista la fine, dove si scrive.
-        let largo = galley.size().x;
-        let dx = if largo > dentro.width() { dentro.width() - largo } else { 0.0 };
-        let origine = egui::pos2(dentro.min.x + dx, dentro.center().y - galley.size().y / 2.0);
-        let painter = ui.painter_at(dentro.expand2(vec2(2.0, 0.0)));
-        painter.galley(origine, galley.clone(), colore);
+        let galley = ui.painter().layout_no_wrap(testo.to_string(), font, colore);
+        // Le lettere prima di un byte del testo vero, e la x del bordo prima di quella lettera.
+        let lettere = |b: usize| self.testo.get(..b).unwrap_or(&self.testo).chars().count();
+        let x_di = |lettera: usize| if mostrato.is_empty() { 0.0 } else { galley.pos_from_cursor(CCursor::new(lettera)).left() };
+        let (x_inizio, x_fine) = (x_di(lettere(self.sel.0)), x_di(lettere(self.sel.1)));
+        let largo = if mostrato.is_empty() { 0.0 } else { galley.size().x };
+        let massimo = (largo - dentro.width()).max(0.0);
+        let id_scorri = risposta.id.with("scorrimento del campo");
+        let mut scorri = if self.fuoco { ui.data(|d| d.get_temp::<f32>(id_scorri)).unwrap_or(massimo) } else { massimo };
         if self.fuoco {
-            let x = if mostrato.is_empty() {
-                origine.x
-            } else {
-                let fine = mostrato.get(..cursore).unwrap_or(mostrato);
-                origine.x + ui.painter().layout_no_wrap(fine.to_string(), font, Color32::PLACEHOLDER).size().x
-            };
-            let alto = galley.size().y.max(20.0);
-            let r = Rect::from_min_max(egui::pos2(x - 1.0, dentro.center().y - alto / 2.0), egui::pos2(x + 1.0, dentro.center().y + alto / 2.0));
-            painter.rect_filled(r, 0.0, colore_cursore);
+            if x_fine - scorri > dentro.width() {
+                scorri = x_fine - dentro.width();
+            }
+            if x_fine - scorri < 0.0 {
+                scorri = x_fine;
+            }
         }
+        let scorri = scorri.clamp(0.0, massimo);
+        ui.data_mut(|d| d.insert_temp(id_scorri, scorri));
+        let origine = pos2(dentro.min.x - scorri, dentro.center().y - galley.size().y / 2.0);
+        let painter = ui.painter_at(dentro.expand2(vec2(2.0, 0.0)));
+        let alto = galley.size().y.max(20.0);
+        let (cima, fondo) = (dentro.center().y - alto / 2.0, dentro.center().y + alto / 2.0);
+        let scelto = self.fuoco && self.sel.0 != self.sel.1 && !mostrato.is_empty();
+        if scelto {
+            let fascia = Rect::from_min_max(pos2(origine.x + x_inizio, cima), pos2(origine.x + x_fine, fondo));
+            painter.rect_filled(fascia, 2.0, colore_cursore.gamma_multiply(0.28));
+        }
+        painter.galley(origine, galley.clone(), colore);
+        if self.fuoco && !scelto {
+            let x = origine.x + x_fine;
+            painter.rect_filled(Rect::from_min_max(pos2(x - 1.0, cima), pos2(x + 1.0, fondo)), 0.0, colore_cursore);
+        }
+        // I gesti del dito sul testo. Il byte del testo vero sotto un punto dello schermo.
+        let al_dito = |p: Pos2| -> usize {
+            if mostrato.is_empty() {
+                return 0;
+            }
+            let lettera = galley.cursor_from_pos(p - origine).index.0;
+            self.testo.char_indices().nth(lettera).map_or(self.testo.len(), |(b, _)| b)
+        };
+        let ctx = ui.ctx().clone();
+        let dito = risposta.interact_pointer_pos();
+        if risposta.double_clicked() || risposta.secondary_clicked() {
+            chiedi(&ctx, self.id, GestoCampo::Parola(dito.map_or(self.sel.1, al_dito)));
+        } else if risposta.clicked()
+            && let Some(p) = dito
+        {
+            chiedi(&ctx, self.id, GestoCampo::Cursore(al_dito(p)));
+        }
+        if !(self.fuoco && self.barra) {
+            return;
+        }
+        // Le maniglie ai due capi della selezione, da trascinare; quale è presa lo ricorda egui.
+        if scelto {
+            let bordo = |x: f32| Bordo { x: (origine.x + x).clamp(dentro.left(), dentro.right()), cima, fondo };
+            let id = risposta.id.with("maniglie del campo");
+            let mut maniglie = ui.data(|d| d.get_temp::<Maniglie>(id)).unwrap_or_default();
+            if let Some(Trascinamento::Sposta { maniglia, punto, .. }) = maniglie.mostra(ui, id, bordo(x_inizio), bordo(x_fine), colore_cursore) {
+                chiedi(&ctx, self.id, GestoCampo::Capo { inizio: maniglia == Maniglia::Inizio, a: al_dito(punto) });
+            }
+            ui.data_mut(|d| d.insert_temp(id, maniglie));
+        }
+        if let Some(gesto) = self.barretta(&ctx, risposta.rect) {
+            chiedi(&ctx, self.id, gesto);
+        }
+    }
+
+    /// La barretta sopra il campo (sotto, se sopra non c'è posto): Taglia e Copia se c'è del
+    /// testo scelto, Incolla, e Tutto se non è già scelto tutto. In un campo segreto solo
+    /// Incolla. Dice la voce toccata.
+    fn barretta(&self, ctx: &Context, campo: Rect) -> Option<GestoCampo> {
+        let mut voci: Vec<(&str, &str, GestoCampo)> = Vec::new();
+        if self.scelto().is_some() {
+            voci.push((icone::CONTENT_CUT, TAGLIA, GestoCampo::Taglia));
+            voci.push((icone::CONTENT_COPY, COPIA, GestoCampo::Copia));
+        }
+        voci.push((icone::CONTENT_PASTE, INCOLLA, GestoCampo::Incolla));
+        if !self.segreto && !self.testo.is_empty() && self.sel != (0, self.testo.len()) {
+            voci.push((icone::SELECT_ALL, TUTTO, GestoCampo::SelezionaTutto));
+        }
+        let barra = voci.iter().fold(BarraContesto::new(), |b, (icona, etichetta, _)| b.azione(icona, etichetta));
+        let scelta = barra.mostra_sopra_tutto(ctx, Id::new(("barretta del campo", self.id)), campo, ctx.content_rect())?;
+        voci.get(scelta).map(|v| v.2)
     }
 
     /// Per l'accessibilità (e le prove): il campo è un campo di testo con quello che contiene; una
@@ -419,6 +744,13 @@ pub struct RispostaRicerca {
     pub campo: Response,
     /// La X: il testo va svuotato.
     pub svuota: bool,
+}
+
+/// Azzera i byte di un testo segreto che non serve più: per chi, fuori dal campo, ha tenuto una
+/// copia di quello che poi è entrato in un campo segreto (il testo degli appunti incollato in una
+/// password; giro di audit 6 del 13/12).
+pub fn azzera_il_testo(testo: &mut String) {
+    azzera(testo);
 }
 
 /// Svuota `testo` dopo averne azzerato i byte, tutti, fino alla capacità (dove possono esserci
@@ -473,6 +805,197 @@ mod test {
         normale.svuota();
         drop(normale);
         assert!(azzerati().iter().all(|b| b.is_empty()), "un campo normale non ha bisogno dell'azzeramento");
+    }
+
+    /// 0.12.0, segnalazione del 13/12 («in Rinomina non mi fa evidenziare il testo, se devo fare
+    /// un copia non me lo fa fare»): i gesti del dito applicati al campo. Il tocco mette il
+    /// cursore; il doppio tocco sceglie la parola e apre la barretta; Tutto, Copia, Taglia e
+    /// Incolla fanno il loro; lo stato va alla tastiera solo se qualcosa è cambiato.
+    #[test]
+    fn i_gesti_scelgono_copiano_tagliano_e_incollano() {
+        let mut c = CampoTesto::new().con_testo("Verbale riunione città.docx");
+        let v0 = c.prendi_fuoco(0).versione;
+        // Il tocco: il cursore al byte, e lo stato nuovo alla tastiera (in unità UTF-16).
+        let a = c.applica(GestoCampo::Cursore(7), None);
+        assert_eq!((c.selezione(), c.barra_aperta()), ((7, 7), false));
+        assert_eq!(a.stato, Some(StatoCampo { testo: c.testo().to_string(), sel: (7, 7), versione: v0 + 1 }));
+        assert!(a.copiato.is_none() && !a.cambiato);
+        // Lo stesso tocco di nuovo: niente da dire alla tastiera.
+        assert_eq!(c.applica(GestoCampo::Cursore(7), None), Applicato::default());
+        // Il doppio tocco dentro «riunione»: la parola, e la barretta.
+        c.applica(GestoCampo::Parola(10), None);
+        assert_eq!((c.selezione(), c.barra_aperta()), ((8, 16), true));
+        // Subito dopo una parola (in fondo a «Verbale»): quella parola.
+        c.applica(GestoCampo::Parola(7), None);
+        assert_eq!(c.selezione(), (0, 7));
+        // Su un segno: quel carattere solo. «città» ha una lettera di due byte.
+        let punto = "Verbale riunione città".len();
+        c.applica(GestoCampo::Parola(punto), None);
+        assert_eq!(c.selezione(), (17, punto), "in fondo a «città» la parola è «città»");
+        c.applica(GestoCampo::Parola(16), None);
+        assert_eq!(c.selezione(), (8, 16), "sullo spazio dopo «riunione» la parola è «riunione»");
+        // In fondo al testo dopo uno spazio: niente da scegliere, il cursore resta lì (per incollare).
+        let mut spazio = CampoTesto::new().con_testo("Copia di ");
+        spazio.applica(GestoCampo::Parola(9), None);
+        assert_eq!((spazio.selezione(), spazio.barra_aperta()), ((9, 9), true));
+        // In un campo vuoto lo stesso: solo la barretta.
+        let mut vuoto = CampoTesto::new();
+        vuoto.applica(GestoCampo::Parola(0), None);
+        assert_eq!((vuoto.selezione(), vuoto.barra_aperta()), ((0, 0), true));
+        // Copia: il testo scelto agli appunti, la barretta si chiude, la selezione resta.
+        let a = c.applica(GestoCampo::Copia, None);
+        assert_eq!((a.copiato.as_deref(), a.cambiato, a.stato.is_some()), (Some("riunione"), false, false));
+        assert_eq!((c.selezione(), c.barra_aperta()), ((8, 16), false));
+        // Tutto, poi Taglia: il campo si svuota e il testo va agli appunti.
+        c.applica(GestoCampo::SelezionaTutto, None);
+        assert_eq!((c.selezione(), c.barra_aperta()), ((0, c.testo().len()), true));
+        let a = c.applica(GestoCampo::Taglia, None);
+        assert_eq!((a.copiato.as_deref(), a.cambiato), (Some("Verbale riunione città.docx"), true));
+        assert_eq!((c.testo(), c.selezione()), ("", (0, 0)));
+        assert_eq!(a.stato.map(|s| (s.testo, s.sel)), Some((String::new(), (0, 0))));
+        // Incolla: senza gli a capo, col cursore dopo; sopra una selezione, al suo posto.
+        let a = c.applica(GestoCampo::Incolla, Some("Turni di\nnovembre\r\n"));
+        assert_eq!((c.testo(), c.selezione(), a.cambiato), ("Turni dinovembre", (16, 16), true));
+        c.applica(GestoCampo::Parola(0), None);
+        c.applica(GestoCampo::Incolla, Some("Ferie"));
+        assert_eq!((c.testo(), c.selezione()), ("Ferie dinovembre", (5, 5)));
+        // I caratteri che girano il verso del testo non entrano in un nome: con U+202E «foto[gira]gpj.exe» si leggerebbe «fotoexe.jpg».
+        let mut girato = CampoTesto::new();
+        girato.applica(GestoCampo::Incolla, Some("foto\u{202E}gpj.exe\u{2066}x\u{2069}"));
+        assert_eq!(girato.testo(), "fotogpj.exex");
+        // I caratteri di controllo degli appunti non entrano (qui una tabulazione, un NUL e un ESC).
+        let mut pulito = CampoTesto::new();
+        pulito.applica(GestoCampo::Incolla, Some("Refer\tto\u{0}\u{1b}[31m 7"));
+        assert_eq!(pulito.testo(), "Referto[31m 7");
+        let mut righe = CampoTesto::a_piu_righe();
+        righe.applica(GestoCampo::Incolla, Some("una\ndue\u{7}"));
+        assert_eq!(righe.testo(), "una\ndue");
+        // Niente negli appunti: non cambia niente.
+        let a = c.applica(GestoCampo::Incolla, None);
+        assert_eq!((a.cambiato, a.stato), (false, None));
+        // Una maniglia: quel capo si sposta, senza scavalcare l'altro.
+        c.applica(GestoCampo::Parola(7), None);
+        assert_eq!(c.selezione(), (6, 16));
+        c.applica(GestoCampo::Capo { inizio: true, a: 0 }, None);
+        assert_eq!(c.selezione(), (0, 16));
+        c.applica(GestoCampo::Capo { inizio: false, a: 5 }, None);
+        assert_eq!(c.selezione(), (0, 5));
+        c.applica(GestoCampo::Capo { inizio: true, a: 16 }, None);
+        assert_eq!(c.selezione(), (4, 5), "resta scelta almeno una lettera");
+        // Scrivere chiude la barretta.
+        assert!(c.barra_aperta());
+        let v = c.versione();
+        c.ricevi("Ferie!", (6, 6), v);
+        assert!(!c.barra_aperta());
+        // Senza il fuoco il gesto cambia il campo ma non dà stati alla tastiera.
+        c.lascia_fuoco();
+        assert_eq!(c.applica(GestoCampo::SelezionaTutto, None).stato, None);
+        assert_eq!(c.selezione(), (0, 6));
+    }
+
+    /// Un nome da cambiare parte tutto scelto: scrivere lo sostituisce.
+    #[test]
+    fn col_testo_scelto_la_selezione_e_tutto_il_testo() {
+        let mut c = CampoTesto::new().con_testo_scelto("Città");
+        assert_eq!(c.selezione(), (0, "Città".len()));
+        assert!(!c.barra_aperta(), "la barretta si apre col dito, non da sola");
+        assert_eq!(c.prendi_fuoco(0), StatoCampo { testo: "Città".into(), sel: (0, 5), versione: 1 });
+    }
+
+    /// Da un campo segreto non si copia e non si taglia, e la «parola» è tutto il testo; si
+    /// incolla. Un campo di cifre incolla solo le cifre. Ogni campo ha il suo numero.
+    #[test]
+    fn un_campo_segreto_non_si_copia_e_un_campo_di_cifre_incolla_le_cifre() {
+        let mut c = CampoTesto::segreto().con_testo("parola d'ordine");
+        c.prendi_fuoco(0);
+        c.applica(GestoCampo::Parola(2), None);
+        assert_eq!(c.selezione(), (0, 15), "i punti non dicono dove finiscono le parole");
+        for gesto in [GestoCampo::Copia, GestoCampo::Taglia] {
+            let a = c.applica(gesto, None);
+            assert_eq!((a.copiato, a.cambiato), (None, false), "{gesto:?} da una password");
+        }
+        assert_eq!(c.testo(), "parola d'ordine");
+        c.applica(GestoCampo::Incolla, Some("nuova"));
+        assert_eq!(c.testo(), "nuova");
+        let mut n = CampoTesto::solo_cifre();
+        n.prendi_fuoco(0);
+        n.applica(GestoCampo::Incolla, Some("pag. 12 di 30"));
+        assert_eq!(n.testo(), "1230");
+        // Un «Incolla» enorme non entra tutto in un campo.
+        let mut lungo = CampoTesto::new();
+        lungo.applica(GestoCampo::Incolla, Some(&"x".repeat(INCOLLA_AL_MASSIMO * 3)));
+        assert_eq!(lungo.testo().len(), INCOLLA_AL_MASSIMO);
+        assert_ne!(c.id(), n.id());
+        assert_ne!(CampoTesto::new().id(), CampoTesto::new().id());
+    }
+
+    /// Sullo schermo: un tocco sul testo lascia il gesto col byte sotto il dito; chi tiene il
+    /// fuoco lo prende una volta sola. Il doppio tocco e la pressione lunga (sul PC il tasto
+    /// destro) chiedono la parola. Con la selezione e la barretta aperta si vedono le voci, e
+    /// toccarne una lascia il suo gesto. Un campo segreto offre solo «Incolla».
+    #[test]
+    fn i_tocchi_sul_testo_diventano_gesti_e_la_barretta_ha_le_sue_voci() {
+        use crate::prova::{banco, tocco};
+        use egui_kittest::kittest::Queryable;
+        let disegna = |ui: &mut Ui, c: &mut CampoTesto| {
+            ui.add_space(200.0);
+            let r = ui.allocate_ui(vec2(360.0, 48.0), |ui| c.mostra(ui, "Nome del file")).inner;
+            // Chi usa il campo applica i gesti, come fa l'app.
+            let _ = r;
+            if let Some(g) = prendi_gesto_del_campo(ui.ctx())
+                && g.campo == c.id()
+            {
+                c.applica(g.gesto, Some("incollato"));
+            }
+        };
+        let mut campo = CampoTesto::new().con_testo("Verbale riunione");
+        campo.prendi_fuoco(0);
+        let mut h = banco(disegna, campo);
+        let rect = h.get_by_role(egui::accesskit::Role::TextInput).rect();
+        // Un tocco a sinistra, sull'inizio del testo: il cursore va lì, non resta in fondo.
+        tocco(&mut h, egui::pos2(rect.left() + 12.0, rect.center().y));
+        let (a, b) = h.state().selezione();
+        assert!(a == b && b <= 1, "il cursore non è andato all'inizio: {a}..{b}");
+        assert!(prendi_gesto_del_campo(&h.ctx).is_none(), "il gesto si prende una volta sola");
+        // Il tasto destro (la pressione lunga del dito) sulla prima parola: scelta, con la barretta.
+        let pos = egui::pos2(rect.left() + 30.0, rect.center().y);
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        h.run_steps(3);
+        assert_eq!(h.state().selezione(), (0, 7));
+        assert!(h.state().barra_aperta());
+        for voce in [TAGLIA, COPIA, INCOLLA, TUTTO] {
+            h.get_by_label(voce);
+        }
+        // «Tutto»: tutto scelto, e la voce non serve più.
+        h.get_by_label(TUTTO).click();
+        h.run_steps(3);
+        assert_eq!(h.state().selezione(), (0, 16));
+        assert!(h.query_by_label(TUTTO).is_none());
+        // «Incolla» sopra la selezione: il testo degli appunti al suo posto, la barretta si chiude.
+        h.get_by_label(INCOLLA).click();
+        h.run_steps(3);
+        assert_eq!(h.state().testo(), "incollato");
+        assert!(!h.state().barra_aperta() && h.query_by_label(INCOLLA).is_none());
+        // Un campo segreto: solo «Incolla».
+        let disegna = |ui: &mut Ui, c: &mut CampoTesto| {
+            ui.add_space(200.0);
+            ui.allocate_ui(vec2(360.0, 52.0), |ui| c.mostra_segreto(ui, "Password", false));
+            if let Some(g) = prendi_gesto_del_campo(ui.ctx()) {
+                c.applica(g.gesto, None);
+            }
+        };
+        let mut segreto = CampoTesto::segreto().con_testo("parola d'ordine");
+        segreto.prendi_fuoco(0);
+        segreto.applica(GestoCampo::Parola(3), None);
+        let mut h = banco(disegna, segreto);
+        h.run_steps(2);
+        h.get_by_label(INCOLLA);
+        for voce in [TAGLIA, COPIA, TUTTO] {
+            assert!(h.query_by_label(voce).is_none(), "un campo segreto offre «{voce}»");
+        }
     }
 
     #[test]

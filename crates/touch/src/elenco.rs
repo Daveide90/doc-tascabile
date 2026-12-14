@@ -77,6 +77,12 @@ pub enum Tipo {
     Altro,
     /// Un archivio compresso (zip, tar, gz): grigio, con l'icona della cartella compressa.
     Archivio,
+    /// Una foto o un'altra immagine (0.12.0): l'app non la apre, la passa a un'altra app.
+    Immagine,
+    /// Un video.
+    Video,
+    /// Musica, una registrazione, un messaggio vocale.
+    Audio,
 }
 
 impl Tipo {
@@ -87,7 +93,7 @@ impl Tipo {
             Tipo::Pdf => (tema::rosso(), tema::rosso_tenue()),
             Tipo::Slide => (tema::ocra(), tema::ocra_tenue()),
             Tipo::Foglio => (tema::verde(), tema::verde_tenue()),
-            Tipo::Cartella | Tipo::Altro | Tipo::Archivio => (tema::matita(), tema::velo()),
+            Tipo::Cartella | Tipo::Altro | Tipo::Archivio | Tipo::Immagine | Tipo::Video | Tipo::Audio => (tema::matita(), tema::velo()),
         }
     }
 
@@ -100,6 +106,9 @@ impl Tipo {
             Tipo::Cartella => icone::FOLDER,
             Tipo::Altro => icone::TEXT_SNIPPET,
             Tipo::Archivio => icone::FOLDER_ZIP,
+            Tipo::Immagine => icone::IMAGE,
+            Tipo::Video => icone::PLAY_ARROW,
+            Tipo::Audio => icone::VOLUME_UP,
         }
     }
 }
@@ -663,6 +672,10 @@ mod test {
         assert_eq!(Tipo::Cartella.icona(), icone::FOLDER);
         assert_eq!(Tipo::Altro.icona(), icone::TEXT_SNIPPET);
         assert_eq!((Tipo::Archivio.colori(), Tipo::Archivio.icona()), ((tema::matita(), tema::velo()), icone::FOLDER_ZIP));
+        // 0.12.0: i file che l'app non apre hanno la loro icona, grigia come «Altro».
+        for (tipo, icona) in [(Tipo::Immagine, icone::IMAGE), (Tipo::Video, icone::PLAY_ARROW), (Tipo::Audio, icone::VOLUME_UP)] {
+            assert_eq!((tipo.colori(), tipo.icona()), ((tema::matita(), tema::velo()), icona));
+        }
     }
 
     #[test]

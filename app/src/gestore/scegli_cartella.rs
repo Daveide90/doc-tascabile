@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Frame, Margin, RichText, ScrollArea, Ui, Vec2, vec2};
-use tascabile_files::{Ordine, Voce, elenca, ordina};
+use tascabile_files::{Chiave, Ordine, Voce, elenca, ordina};
 use tascabile_platform::diagnosi;
 use tascabile_touch::tema;
 use tascabile_touch::{BarraAlta, Peso, Pulsante, Scheda, icone, t};
@@ -72,7 +72,7 @@ impl ScegliDove {
     pub(crate) fn entra(&mut self, cartella: PathBuf) {
         let mut voci = elenca(&cartella).map(|v| v.into_iter().filter(|v| v.cartella).collect::<Vec<_>>());
         if let Ok(v) = voci.as_mut() {
-            ordina(v, Ordine::Nome);
+            ordina(v, Ordine::per(Chiave::Nome));
             diagnosi(format!("scegli dove: {} cartelle", v.len()));
         }
         self.sottocartelle = voci;

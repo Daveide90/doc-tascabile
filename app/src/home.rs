@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use eframe::egui::{self, Color32, Frame, Margin, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
-use tascabile_files::{Recente, Recenti, Scorciatoia, Tipo, Voce, elenca, nome_contiene, scorciatoie};
+use tascabile_files::{Genere, Recente, Recenti, Scorciatoia, Tipo, Voce, elenca, nome_contiene, scorciatoie};
 use tascabile_platform::diagnosi;
 use tascabile_touch::tema::{self, Carattere};
 use tascabile_touch::{
@@ -120,10 +120,20 @@ pub(crate) fn tipo_della_voce(tipo: Tipo) -> tascabile_touch::Tipo {
     }
 }
 
-/// Un file di questo tipo si vede nella sezione «File»: quelli che l'app apre, e gli archivi
-/// (piano del gestore dei file, compito 17), dove si guarda dentro.
-pub(crate) fn si_vede_nel_gestore(tipo: Tipo) -> bool {
-    si_apre(tipo) || tipo == Tipo::Archivio
+/// L'icona della voce di elenco per il genere di un file: dalla 0.12.0 la sezione «File» mostra
+/// tutti i file, anche quelli che l'app non apre (immagini, video, audio), con la loro icona.
+pub(crate) fn tipo_del_genere(genere: Genere) -> tascabile_touch::Tipo {
+    match genere {
+        Genere::Documento => tascabile_touch::Tipo::Word,
+        Genere::Pdf => tascabile_touch::Tipo::Pdf,
+        Genere::Presentazione => tascabile_touch::Tipo::Slide,
+        Genere::Foglio => tascabile_touch::Tipo::Foglio,
+        Genere::Immagine => tascabile_touch::Tipo::Immagine,
+        Genere::Video => tascabile_touch::Tipo::Video,
+        Genere::Audio => tascabile_touch::Tipo::Audio,
+        Genere::Archivio => tascabile_touch::Tipo::Archivio,
+        Genere::Altro => tascabile_touch::Tipo::Altro,
+    }
 }
 
 /// «24 file», «1 file», «Nessun file»; «Non si legge» se la cartella non si è letta.
@@ -217,6 +227,13 @@ pub enum Azione {
         nome: String,
     },
     ApriRecente(Recente),
+    /// Un file della sezione «File» da dare a un'altra app (0.12.0): toccato, se Tascabile non
+    /// lo apre (`scegli` falso: l'app solita del telefono), o «Apri con un'altra app» nel suo
+    /// menu (`scegli` vero: l'elenco delle app).
+    ApriFuori {
+        percorso: PathBuf,
+        scegli: bool,
+    },
     CondividiRecente(Recente),
     /// Una scorciatoia della griglia toccata: la sezione «File» in quella cartella.
     ApriCartella(PathBuf),

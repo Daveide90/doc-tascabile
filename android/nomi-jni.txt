@@ -23,6 +23,7 @@ Lit/tascabile/app/MainActivity; tascabileCondividiTesto (Ljava/lang/String;Ljava
 Lit/tascabile/app/MainActivity; tascabileCopy (Ljava/lang/String;)V
 Lit/tascabile/app/MainActivity; tascabilePaste ()Ljava/lang/String;
 Lit/tascabile/app/MainActivity; tascabileApriIndirizzo (Ljava/lang/String;)V
+Lit/tascabile/app/MainActivity; tascabileApriConAltraApp (Ljava/lang/String;ZLjava/lang/String;Ljava/lang/String;)V
 Lit/tascabile/app/MainActivity; tascabilePresentazione (Z)V
 Lit/tascabile/app/MainActivity; tascabileRiservata (Z)V
 Lit/tascabile/app/MainActivity; tascabileSistemaScuro ()Z

@@ -22,7 +22,10 @@ mod strumenti;
 pub mod tema;
 
 pub use barre::{BarraAlta, BarraContesto, BarraFlottante, BarraInBasso, BarraScorrevole, BarraVoci, RispostaBarraAlta};
-pub use campo::{CampoTesto, MOSTRA, NASCONDI, PUNTO_SEGRETO, Ricevuto, RispostaRicerca, RispostaSegreto, StatoCampo};
+pub use campo::{
+    Applicato, CampoTesto, GestoCampo, MOSTRA, NASCONDI, PUNTO_SEGRETO, Ricevuto, RichiestaCampo, RispostaRicerca, RispostaSegreto, StatoCampo,
+    azzera_il_testo, prendi_gesto_del_campo,
+};
 pub use controlli::{
     Campione, GrigliaTabella, GruppoSegmentato, Passo, Tavolozza, Tinta, Verso, etichetta_sezione, fila_scorrevole, misura_tabella, titoletto,
 };

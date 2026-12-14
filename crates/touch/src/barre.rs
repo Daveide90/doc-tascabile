@@ -654,6 +654,20 @@ impl<'a> BarraContesto<'a> {
         scelto
     }
 
+    /// Come [`mostra_in_primo_piano`](Self::mostra_in_primo_piano), ma sopra tutto, anche sopra
+    /// un foglio dal fondo o un dialogo: la barretta di un campo di testo (0.12.0), che può stare
+    /// in un foglio (quello di «Rinomina»). Un foglio toccato torna sopra le altre aree in primo
+    /// piano e la coprirebbe; nello strato dei suggerimenti resta sopra e si tocca.
+    pub fn mostra_sopra_tutto(self, ctx: &Context, id: Id, selezione: Rect, zona: Rect) -> Option<usize> {
+        let rect = Self::posto(self.misura_nella(ctx, zona), selezione, zona);
+        let mut scelto = None;
+        Area::new(id).order(Order::Tooltip).fixed_pos(rect.min).constrain(false).interactable(true).show(ctx, |ui| {
+            ui.allocate_rect(rect, Sense::hover());
+            scelto = self.mostra(ui, selezione, zona);
+        });
+        scelto
+    }
+
     /// Disegna la barra vicino alla `selezione`, dentro la `zona`, sopra quello che c'è già, e
     /// dice quale azione (o quale colore, dopo le azioni) è stata toccata.
     pub fn mostra(self, ui: &mut Ui, selezione: Rect, zona: Rect) -> Option<usize> {
